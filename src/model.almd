@@ -1,0 +1,77 @@
+// One model turn with tools, through almai.live (almide-ai/almai).
+//
+// almai.live holds the providers and the call: model ids (cf:..., openai:..., any
+// NAME: with NAME_BASE_URL and NAME_API_KEY, claude[:MODEL] for Claude Code's claude
+// -p), the streamed request running in the background so the answer can be shown as it
+// is written and stopped on Esc, curl bounding it in time, the cost from each
+// provider's own meter. The same module serves golemide, so one model id means the same
+// in both. What stays here are the names the loop uses, and two choices of comide's:
+//   - reasoning effort goes to Cloudflare only; elsewhere it is an error on a model that
+//     does not reason
+//   - claude -p keeps its session between the calls of one comide process, in the
+//     scratch directory, so each call sends only what is new
+
+import almai.live as live
+import almai.core as core
+import env
+
+// `arguments` is the JSON text the model wrote, parsed only when the tool runs, so a
+// malformed one can be answered as a tool error the model reads, not a crash.
+type ToolCall = { id: String, name: String, arguments: String }
+type Reply = { content: String, reasoning: String, calls: List[ToolCall], finish: String,
+  cost_usd: Float, input_tokens: Int, cached_tokens: Int, output_tokens: Int, ms: Int }
+
+type Call = { pending: live.Pending }
+
+let LIMITS = live.Limits { total_s: 900, idle_s: 120 }
+
+// Where a model id goes, checked at start and on /model: a missing key is one line.
+effect fn endpoint_of(model: String) -> Result[Unit, String] = {
+  let _ = live.endpoint(model)!
+  ok(())
+}
+
+fn effort_for(model: String, effort: String) -> String =
+  if (live.split_model(model)).0 == "cf" then effort else ""
+
+// Failures go back as almai.core's words for them ("status 429: ...", "transport: ..."),
+// which the loop's retry reads.
+effect fn start(model: String, messages: List[Value], tools: List[Value], max_tokens: Int, effort: String, scratch: String) -> Result[Call, String] =
+  match live.start(live.Request { model: model, messages: messages, tools: tools, max_tokens: max_tokens,
+    effort: effort_for(model, effort), session: scratch + "/claude-session.json" }, LIMITS) {
+    ok(p) => ok(Call { pending: p }),
+    err(e) => err(core.error_text(e)),
+  }
+
+effect fn is_done(c: Call) -> Bool = live.is_done(c.pending)!
+
+effect fn text_so_far(c: Call) -> String = live.text_so_far(c.pending)!
+
+effect fn abandon(c: Call) -> Unit = live.cancel(c.pending)!
+
+// A request with no tools, waited for without showing it: the calls comide makes for
+// itself (a hand-over note), where there is nothing to stream to the person.
+let ASK_MAX_MS = 600000
+
+effect fn ask(model: String, messages: List[Value], max_tokens: Int, effort: String, scratch: String) -> Result[Reply, String] = {
+  let c = start(model, messages, [], max_tokens, effort, scratch)!
+  let t0 = datetime.now_ms()
+  while not is_done(c)! and datetime.now_ms() - t0 <= ASK_MAX_MS { env.sleep_ms(100) }
+  if not is_done(c)! then { abandon(c)!; err("request timeout: no complete answer within 600s") }
+  else settle(c)
+}
+
+effect fn settle(c: Call) -> Result[Reply, String] =
+  match live.finish(c.pending) {
+    err(e) => err(core.error_text(e)),
+    ok(r) => ok(Reply { content: r.content, reasoning: r.reasoning, calls: list.map(r.calls, (t) => ToolCall { id: t.id, name: t.name, arguments: t.arguments }),
+      finish: core.finish_name(r.finish), cost_usd: r.cost.usd, input_tokens: core.count(r.usage.input), cached_tokens: core.count(r.usage.cache_read),
+      output_tokens: core.count(r.usage.output), ms: r.ms }),
+  }
+
+test "reasoning effort goes to Cloudflare only" {
+  assert_eq(effort_for("cf:glm-5.3", "low"), "low")
+  assert_eq(effort_for("glm-5.3", "low"), "low")
+  assert_eq(effort_for("openrouter:x/y", "low"), "")
+  assert_eq(effort_for("claude", "low"), "")
+}

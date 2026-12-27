@@ -1,0 +1,58 @@
+// Copied from golemide (src/envfile.almd); the two agents read credentials the same way.
+// .env loading: values are literal, nothing is expanded, and an existing
+// environment variable always wins over the file. Returns the names loaded,
+// never the values.
+
+import fs
+import env
+
+fn parse_env(text: String) -> List[(String, String)] = list.filter_map(string.split(text, "\n"), entry_of)
+
+// One line as (name, value): blank lines and # comments are none, `export ` is dropped,
+// and matching quotes around the value are taken off.
+fn entry_of(line: String) -> (String, String)? = {
+  let s = string.trim(line)
+  if s == "" or string.starts_with(s, "#") then none
+  else match string.split_once(s, "=") {
+    some((k, v)) => {
+      let key = string.trim(string.strip_prefix(string.trim(k), "export ") ?? string.trim(k))
+      if key == "" then none else some((key, unquoted(string.trim(v))))
+    },
+    none => none,
+  }
+}
+
+fn unquoted(v: String) -> String =
+  if string.len(v) > 1 and ((string.starts_with(v, "\"") and string.ends_with(v, "\"")) or (string.starts_with(v, "'") and string.ends_with(v, "'")))
+  then string.slice(v, 1, string.len(v) - 1) else v
+
+// Where credentials are looked for, in order: the project, the directory the command
+// was run from, and one place shared by golemide and comide, so one key serves
+// both: $XDG_CONFIG_HOME/golemide/.env, or ~/.config/golemide/.env.
+effect fn dirs_for(root: String) -> List[String] = {
+  let config = env.get("XDG_CONFIG_HOME") ?? ""
+  let base = if config == "" then (env.get("HOME") ?? "") + "/.config" else config
+  [root, env.cwd() ?? ".", base + "/golemide"]
+}
+
+effect fn load(dirs: List[String]) -> List[String] = {
+  var loaded: List[String] = []
+  var seen: List[String] = []
+  for dir in dirs {
+    let p = dir + "/.env"
+    if not list.contains(seen, p) and fs.exists(p) then {
+      list.push(seen, p)
+      match fs.read_text(p) {
+        err(_) => (),
+        ok(text) => for (k, v) in parse_env(text) {
+          if (env.get(k) ?? "") == "" then { env.set(k, v)!; list.push(loaded, k) }
+        },
+      }
+    }
+  }
+  loaded
+}
+
+test "parse_env: quotes, export, comments" {
+  assert_eq(parse_env("# c\nexport A=1\nB=\"two words\"\nC='x'\n\nD=\n"), [("A", "1"), ("B", "two words"), ("C", "x"), ("D", "")])
+}

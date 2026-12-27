@@ -1,0 +1,365 @@
+// One request from the person, worked to an answer: send the conversation and the
+// tools, run whatever tools the model calls, send their results back, and stop when it
+// answers in words -- unless the work it says is done has a check that fails
+// (watch.almd), or the same calls keep coming back.
+
+import json
+import env
+import fs
+import process
+import self.model
+import self.tools
+import self.toolkit
+import self.ui
+import self.watch
+import self.convo
+import self.options
+import self.asking
+import self.waiting
+import self.handover
+import self.goal
+import self.rules
+import self.hooks
+
+// A turn in progress. `tin`, `tcached` and `tout` are the tokens spent; `sigs` are the
+// calls made since the model was last told it was looping. `request` is what the person
+// asked, word for word, and `last_in` the input tokens the provider counted on the last
+// call: the size of the conversation, which decides when a hand-over note takes its place.
+// `aim` is the session's goal (goal.almd), "" for none: how many times the model has been
+// asked whether it is met, whether the last thing said to it was that question, and
+// whether it has said it is.
+type Turn = { messages: List[Value], cost: Float, allow: Bool, steps: Int, done: Bool, interrupted: Bool,
+  tin: Int, tcached: Int, tout: Int, work: watch.Work, check_rounds: Int, sigs: List[String], loop_warned: Bool,
+  request: String, last_in: Int,
+  aim: String, aim_rounds: Int, aim_asked: Bool, aim_met: Bool }
+
+fn said(t: Turn, m: Value) -> Turn = { ...t, messages: t.messages + [m] }
+
+fn ended(t: Turn) -> Turn = { ...t, done: true }
+
+// The hooks of an event (hooks.almd), run and their own failures said to the person.
+effect fn hooked(opts: options.Options, setup: toolkit.Setup, event: String, tool: String, tool_input: Value, response: String, prompt: String) -> hooks.Outcome =
+  if setup.hooks_json == "" then hooks.quiet()
+  else {
+    let session = list.last(string.split(setup.scratch, "/")) ?? ""
+    let o = hooks.run(hooks.parsed(setup.hooks_json), event, tool, setup.root, hooks.input(event, session, setup.root, tool, tool_input, response, prompt))!
+    for f in o.failures { options.show(opts, ui.note_line(opts.ui, f))! }
+    o
+  }
+
+// How many times in one request a Stop hook may say the work is not finished.
+let STOP_ROUNDS = 5
+
+// A request, unless a UserPromptSubmit hook stops it; what such a hook prints goes to the
+// model under the request.
+effect fn turn(opts: options.Options, setup0: toolkit.Setup, s: options.Session, user: String) -> options.Session = {
+  // Plan mode is the session's, and can be switched while it runs; --read-only is the run's.
+  let setup = if s.plan then { ...setup0, frozen: "plan" } else if opts.read_only then { ...setup0, frozen: "look" } else setup0
+  let before = hooked(opts, setup, "UserPromptSubmit", "", value.null(), "", user)!
+  if before.stopped then {
+    options.show(opts, "\n" + ui.result_line(opts.ui, "not sent: a hook stopped this request: " + before.reason, true))!
+    s
+  } else worked(opts, setup, s, user, user
+    + (if before.printed == "" then "" else "\n\n[Added by a hook]\n" + before.printed)
+    + (if s.plan then "\n\n" + PLAN_NOTE else ""))!
+}
+
+// Said under every request while a plan is being written, so the model does not have to
+// find out from a refused call.
+let PLAN_NOTE = "[Plan mode: look at the project and answer with a plan, not with changes. Say what you would change, in which files, in what order, and how each step would be checked. Tools that change files or run commands will not run until the user approves the plan.]"
+
+effect fn worked(opts: options.Options, setup: toolkit.Setup, s: options.Session, user: String, sent: String) -> options.Session = {
+  var t = Turn { messages: s.messages + [convo.message("user", sent)], cost: 0.0, allow: s.allow_shell, steps: 0, done: false, interrupted: false,
+    tin: 0, tcached: 0, tout: 0, work: watch.fresh(s.check), check_rounds: 0, sigs: [], loop_warned: false,
+    // A goal is not pressed in a session that cannot act on it.
+    request: user, last_in: s.last_in, aim: if setup.frozen == "" then s.goal else "", aim_rounds: 0, aim_asked: false, aim_met: false }
+  let too_long = handover.limit()!
+  var stop_rounds = 0
+  while not t.done {
+    // Not when there is next to nothing after the system prompt: then the size is the
+    // system prompt's, and a note would be written before every call and shorten nothing.
+    if t.last_in > too_long and list.len(t.messages) > 4 then { t = handed_over(opts, setup, t)! }
+    t = step(opts, setup, s, { ...t, messages: convo.compacted(t.messages) })!
+    // The turn ended on an answer: a Stop hook may say the work is not finished, and its
+    // reason goes to the model as the next thing said.
+    if t.done and not t.interrupted and stop_rounds < STOP_ROUNDS and ended_on_answer(t.messages) then {
+      let at_stop = hooked(opts, setup, "Stop", "", value.null(), "", "")!
+      if at_stop.stopped then {
+        stop_rounds = stop_rounds + 1
+        options.show(opts, "\n" + ui.note_line(opts.ui, "a hook says the work is not finished; comide passes that on"))!
+        t = { ...said(t, convo.message("user", "A check the user set up says the work is not finished:\n" + at_stop.reason)), done: false }
+      }
+    }
+  }
+  let _ = fs.write_text(setup.scratch + "/transcript.json", json.stringify(value.array(t.messages)))
+  // A turn stopped before the model said anything cost nothing and did nothing; a line
+  // of zeros under it would only be noise.
+  if not (t.interrupted and t.steps == 0) then
+    options.show(opts, "\n" + ui.footer(opts.ui, t.steps, t.tin, t.tcached, t.tout, convo.usd(t.cost), convo.usd(s.cost + t.cost)))!
+  { ...s, messages: t.messages, cost: s.cost + t.cost, allow_shell: t.allow, steps: s.steps + t.steps, check: t.work.check,
+    goal: if t.aim_met then "" else s.goal, last_in: t.last_in }
+}
+
+// Whether the last thing in the conversation is the model answering in words, not a turn
+// cut short by a step limit or an unreachable model.
+fn ended_on_answer(messages: List[Value]) -> Bool = match list.last(messages) {
+  none => false,
+  some(m) => (value.get_string(m, "role") ?? "") == "assistant" and list.is_empty(value.get_array(m, "tool_calls") ?? []),
+}
+
+// The conversation has outgrown the model: a note takes its place (handover.almd). If the
+// note cannot be written the turn goes on as it was, and is not asked again until the
+// conversation has grown by another call.
+effect fn handed_over(opts: options.Options, setup: toolkit.Setup, t: Turn) -> Turn =
+  match handover.written(opts.model, opts.effort, setup.scratch, t.messages, t.request, t.aim) {
+    err(e) => {
+      options.show(opts, "\n" + ui.note_line(opts.ui, "the conversation is long, and a note could not be written in its place: " + string.take(e, 200)))!
+      { ...t, last_in: 0 }
+    },
+    ok(n) => {
+      options.show(opts, "\n" + ui.note_line(opts.ui, "the conversation was long; a note now stands in its place (" + int.to_string(n.before / 1000) + "k → "
+        + int.to_string(n.after / 1000) + "k characters, " + convo.usd(n.cost_usd) + "); what it replaced is in " + n.kept_at))!
+      // The question about the goal went with the conversation it was in: the model has
+      // not been asked, as far as the note it now reads can tell.
+      { ...t, messages: n.messages, cost: t.cost + n.cost_usd, last_in: 0, aim_asked: false }
+    },
+  }
+
+// One model call and what follows from it.
+effect fn step(opts: options.Options, setup: toolkit.Setup, s: options.Session, t0: Turn) -> Turn = {
+  let u = opts.ui
+  // What the person said while the last step was worked (waiting.almd) is said to the
+  // model before its next reply.
+  let said_meanwhile = waiting.told(opts)!
+  let t1 = if said_meanwhile == "" then t0 else { ...t0, messages: t0.messages + [convo.message("user", said_meanwhile)] }
+  // Stopped to say something else at once: the request ends here.
+  let t = if waiting.stopping(opts)! then { ...t1, steps: opts.max_steps + 1, done: true } else t1
+  if t.steps >= opts.max_steps then {
+    options.show(opts, "\n" + ui.note_line(u, "stopped after " + int.to_string(t.steps) + " steps without a final answer; say how to continue"))!
+    ended(t)
+  } else match waiting.call_model(opts, setup.scratch, t.messages, 0) {
+    err(e) => {
+      options.show(opts, "\n" + ui.result_line(u, "the model could not be reached: " + string.take(e, 300), true))!
+      ended(t)
+    },
+    ok(h) => if h.interrupted then {
+      options.show(opts, ui.result_line(u, "Interrupted · what should comide do instead?", true))!
+      { ...t, done: true, interrupted: true }
+    } else {
+      let r = h.reply
+      let calls = convo.with_ids(r.calls, s.steps + t.steps)
+      let spent = said({ ...t, cost: t.cost + r.cost_usd, tin: t.tin + r.input_tokens, tcached: t.tcached + r.cached_tokens,
+        tout: t.tout + r.output_tokens, last_in: r.input_tokens }, convo.assistant_message(r.content, calls))
+      let next = if list.is_empty(calls) then answered(opts, setup, spent, h)! else acted(opts, setup, spent, h, calls)!
+      record_cost(s.cost + next.cost)!
+      { ...next, steps: next.steps + 1 }
+    },
+  }
+}
+
+// The model answered in words. Whether that ends the turn is watch.almd's call: the work
+// may have a check to run, or one that failed last time. An answer the turn goes on past
+// is still shown in a conversation, where it has been streaming; under -p only the last
+// answer goes to stdout.
+effect fn answered(opts: options.Options, setup: toolkit.Setup, t: Turn, h: waiting.Heard) -> Turn =
+  match watch.at_finish(t.work, t.check_rounds) {
+    Done => if t.aim == "" then {
+      finish_answer(opts, h.reply, h.printed)!
+      ended(t)
+    } else match goal.after_answer(t.aim, h.reply.content, t.aim_asked, t.aim_rounds) {
+      // A goal stands (goal.almd): an answer is not the end until the model says the goal
+      // is met, or shows it needs the person.
+      Ask => {
+        if opts.live then finish_answer(opts, h.reply, h.printed)!
+        options.show(opts, "\n" + ui.note_line(opts.ui, "a goal stands; comide asks whether it is met"))!
+        said({ ...t, aim_asked: true, aim_rounds: t.aim_rounds + 1 }, convo.message("user", goal.asked(t.aim)))
+      },
+      Met => {
+        finish_answer(opts, h.reply, h.printed)!
+        options.show(opts, "\n" + ui.note_line(opts.ui, "the goal is met, by the model's account, and is cleared"))!
+        ended({ ...t, aim_met: true })
+      },
+      NeedsPerson => {
+        finish_answer(opts, h.reply, h.printed)!
+        ended(t)
+      },
+      Enough => {
+        finish_answer(opts, h.reply, h.printed)!
+        options.show(opts, "\n" + ui.note_line(opts.ui, "asked " + int.to_string(t.aim_rounds) + " times whether the goal is met; say how to continue"))!
+        ended(t)
+      },
+    },
+    RunCheck(command) => {
+      if opts.live then finish_answer(opts, h.reply, h.printed)!
+      let (out, bad, ran, allow_now) = run_check(opts, setup, command, t.allow)!
+      let checked = { ...t, allow: allow_now, check_rounds: t.check_rounds + 1, work: if ran then watch.checked(t.work, command, bad) else t.work }
+      if ran and bad then said(checked, convo.message("user", watch.check_failed_note(command, out)))
+      else {
+        if not opts.live then finish_answer(opts, h.reply, h.printed)!
+        ended(checked)
+      }
+    },
+    Remind(command) => {
+      if opts.live then finish_answer(opts, h.reply, h.printed)!
+      options.show(opts, "\n" + ui.note_line(opts.ui, "the last run of " + command + " failed; comide asks the model to go on"))!
+      said({ ...t, check_rounds: t.check_rounds + 1 }, convo.message("user", watch.still_failing_note(command)))
+    },
+  }
+
+// The model called tools: the words it said first, then the calls run and their results
+// recorded, then a look at whether it is going round in circles.
+effect fn acted(opts: options.Options, setup: toolkit.Setup, t: Turn, h: waiting.Heard, calls: List[model.ToolCall]) -> Turn = {
+  let r = h.reply
+  let u = opts.ui
+  // Words said before the calls: streamed already in a conversation.
+  if not opts.live and string.trim(r.content) != "" then eprintln("\n" + convo.answer_lines(u, r.content, true))
+  else if opts.live and string.trim(string.drop(r.content, h.printed)) != "" then println(convo.answer_lines(u, string.drop(r.content, h.printed), h.printed == 0))
+  let ran = run_calls(opts, setup, calls, t.allow, t.work)!
+  looping(opts, { ...t, messages: t.messages + ran.results, allow: ran.allow, cost: t.cost + ran.spent, work: ran.work, aim_asked: false,
+    sigs: t.sigs + list.map(calls, (c) => watch.signature(c.name, c.arguments)) })!
+}
+
+// The same calls three times over: the model is told once, and stopped the second time.
+effect fn looping(opts: options.Options, t: Turn) -> Turn =
+  if not watch.repeating(t.sigs) then t
+  else if t.loop_warned then {
+    options.show(opts, "\n" + ui.note_line(opts.ui, "stopped: the same calls kept coming back; say how to continue"))!
+    ended(t)
+  } else {
+    options.show(opts, "\n" + ui.note_line(opts.ui, "the same calls three times over; comide asks the model to step back"))!
+    said({ ...t, loop_warned: true, sigs: ([]: List[String]) }, convo.message("user", watch.LOOP_NOTE))
+  }
+
+// ---- the tools, shown ------------------------------------------------------------------
+
+type Ran = { results: List[Value], allow: Bool, spent: Float, work: watch.Work }
+
+// The tool messages, whether shell is allowed from now on, what the tools spent on models
+// of their own, and what the calls did to the work (watch.almd).
+effect fn run_calls(opts: options.Options, setup: toolkit.Setup, calls: List[model.ToolCall], allow0: Bool, work0: watch.Work) -> Ran = {
+  var ran = Ran { results: [], allow: allow0, spent: 0.0, work: work0 }
+  for c in calls { ran = run_call(opts, setup, c, ran)! }
+  ran
+}
+
+// A tool holds this program until it is done (a map of a large directory, a solve of
+// minutes), and nothing could be drawn meanwhile: the first person to use 0.7.0 typed
+// "what is happening now?" into a silent screen. So a small program beside the tool
+// writes one line to the terminal, rewritten in place: that the tool is running and for
+// how long. It ends when the file named here appears, and says so by a second file, so
+// that its last write is never after the result's. "" when nothing is drawn.
+// Where keys are read while the tool runs ($3, aside.almd), the line also says what the
+// person is typing and what the keys do.
+let TICKER = "s=$SECONDS; f=0; while [ ! -e \"$1\" ]; do case $((f % 4)) in 0) m='✻';; 1) m='✦';; 2) m='✧';; *) m='✶';; esac; "
+  + "d=''; if [ -n \"$3\" ]; then d=' · esc to stop'; n=$(grep -c . \"$3.told\" 2> /dev/null); [ \"$n\" -gt 0 ] 2> /dev/null && d=\"$d · $n for the next step\"; "
+  + "t=$(tr '\\n' ' ' < \"$3\" 2> /dev/null); if [ -n \"$t\" ]; then d=\"$d · ❯ $t▏ enter: next step · tab: after · esc: stop and send now\"; else d=\"$d · type to tell comide more\"; fi; fi; "
+  + "printf '\\r\\033[33m%s Running %s…\\033[0m\\033[2m %ss%s\\033[0m\\033[K' \"$m\" \"$2\" $((SECONDS - s)) \"$d\" > /dev/tty; f=$((f + 1)); sleep 0.3; done; "
+  + "printf '\\r\\033[K' > /dev/tty; : > \"$1.gone\""
+
+effect fn ticking(opts: options.Options, setup: toolkit.Setup, what: String) -> String =
+  if not (opts.live and opts.ui.color) then ""
+  else {
+    let stop = setup.scratch + "/tick-" + int.to_string(datetime.now_ms())
+    match process.start(process.ProcessCommand { cmd: "bash", args: ["-c", TICKER, "tick", stop, what, setup.aside] }) {
+      ok(_) => stop,
+      err(_) => "",
+    }
+  }
+
+effect fn ticked(stop: String) -> Unit =
+  if stop == "" then ()
+  else {
+    let _ = fs.write_text(stop, "")
+    let t0 = datetime.now_ms()
+    while not fs.exists(stop + ".gone") and datetime.now_ms() - t0 < 1500 { env.sleep_ms(20) }
+  }
+
+effect fn run_call(opts: options.Options, setup: toolkit.Setup, c: model.ToolCall, ran: Ran) -> Ran = {
+  let u = opts.ui
+  options.show(opts, "\n" + ui.call_line(u, c.name, tools.call_label(c.name, c.arguments)))!
+  // The settings speak first (rules.almd); a call they say nothing of is asked about as
+  // it always was. `refused` is what the model is told when the settings stopped the call.
+  let (rule_tool, about) = tools.subject_of(c.name, c.arguments, setup.root)
+  // A PreToolUse hook is heard before the rules: it can stop a call they would allow.
+  let call_input = json.parse(if string.trim(c.arguments) == "" then "{}" else c.arguments) ?? value.object([])
+  // In a session that only looks (plan mode, --read-only) the tools that change things
+  // are not run, whatever the rules allow, and no hook is troubled about them.
+  let held = setup.frozen != "" and tools.changes(c.name)
+  let pre = if held then hooks.quiet() else hooked(opts, setup, "PreToolUse", c.name, call_input, "", "")!
+  let (p, refused) = if held then (asking.Permission { run: false, allow_from_now: ran.allow, said: "" }, tools.frozen_reason(setup.frozen))
+    else if pre.stopped then (asking.Permission { run: false, allow_from_now: ran.allow, said: "" },
+      "Not run: a check the user set up stopped this call:\n" + pre.reason)
+    else match rules.decide(setup.allow_rules, setup.ask_rules, setup.deny_rules, rule_tool, about) {
+    Denied(rule) => (asking.Permission { run: false, allow_from_now: ran.allow, said: "" },
+      "Not run: the settings deny this call (" + rule + "). Do not look for another way to do the same thing; go on without it, or say what you need."),
+    Allowed(_) => (asking.Permission { run: true, allow_from_now: ran.allow, said: "" }, ""),
+    Asked(rule) => if not opts.live then (asking.Permission { run: false, allow_from_now: ran.allow, said: "" },
+        "Not run: the settings say to ask a person before this call (" + rule + "), and nobody is here to ask.")
+      else {
+        let a = asking.permitted(opts, false, "The settings ask before this (" + rule + "). Run it?")!
+        // "Stop asking" at this question is not taken as leave for everything else.
+        (asking.Permission { run: a.run, allow_from_now: ran.allow, said: a.said }, "")
+      },
+    Unsaid => (match tools.command_of(c.name, c.arguments) {
+      some(_) => asking.permitted(opts, ran.allow, "Run this command?")!,
+      none => asking.Permission { run: true, allow_from_now: ran.allow, said: "" },
+    }, ""),
+  }
+  let tick = if p.run then ticking(opts, setup, c.name)! else ""
+  let ran0 = if p.run then some(tools.run(setup, c.name, c.arguments)!) else none
+  ticked(tick)!
+  let r0 = if p.run then (ran0 ?? toolkit.failed("", "not run"))
+    else if refused != "" then toolkit.failed(refused, if held then (if setup.frozen == "plan" then "not run: plan mode" else "not run: this session only looks")
+      else if pre.stopped then "not run: a hook" else "not run: the settings")
+    else toolkit.failed(asking.declined(opts, p.said), if p.said == "" then "not run" else "not run: " + p.said)
+  // A PostToolUse hook sees what the tool did, and its objection goes under the result.
+  let post = if p.run then hooked(opts, setup, "PostToolUse", c.name, call_input, string.take(r0.text, 20000), "")! else hooks.quiet()
+  let r = if post.stopped then toolkit.ToolResult { text: r0.text + "\n\n[A check the user set up objects to this:]\n" + post.reason, brief: r0.brief + " · a hook objects", failed: true, cost_usd: r0.cost_usd }
+    else r0
+  options.show(opts, ui.result_line(u, r.brief, r.failed))!
+  Ran { results: ran.results + [convo.tool_message(c.id, r.text)], allow: p.allow_from_now, spent: ran.spent + r.cost_usd,
+    work: if p.run then watch.after(ran.work, c.name, c.arguments, r.failed) else ran.work }
+}
+
+// The model said it was done with files changed since the check last ran: comide runs the
+// check itself, asking first as for any command. (the output, whether it failed, whether
+// it ran, shell allowed from now on)
+effect fn run_check(opts: options.Options, setup: toolkit.Setup, command: String, allow0: Bool) -> (String, Bool, Bool, Bool) = {
+  let u = opts.ui
+  options.show(opts, "\n" + ui.call_line(u, "shell", command + "  (comide checks the change)"))!
+  // comide's own check is a shell command like any other, and a hook for shell hears of it.
+  let pre = hooked(opts, setup, "PreToolUse", "shell", value.object([("command", value.string(command))]), "", "")!
+  let p = if pre.stopped then asking.Permission { run: false, allow_from_now: allow0, said: "" }
+    else match rules.decide(setup.allow_rules, setup.ask_rules, setup.deny_rules, "shell", command) {
+    Denied(_) => asking.Permission { run: false, allow_from_now: allow0, said: "" },
+    Allowed(_) => asking.Permission { run: true, allow_from_now: allow0, said: "" },
+    Asked(_) => if opts.live then { let a = asking.permitted(opts, false, "Run this command to check the change?")!; asking.Permission { run: a.run, allow_from_now: allow0, said: a.said } }
+      else asking.Permission { run: false, allow_from_now: allow0, said: "" },
+    Unsaid => asking.permitted(opts, allow0, "Run this command to check the change?")!,
+  }
+  if not p.run then {
+    options.show(opts, ui.result_line(u, "not run", true))!
+    ("", false, false, p.allow_from_now)
+  } else {
+    let r = tools.run(setup, "shell", json.stringify(value.object([("command", value.string(command))])))!
+    options.show(opts, ui.result_line(u, r.brief, r.failed))!
+    (r.text, r.failed, true, p.allow_from_now)
+  }
+}
+
+// What is left of an answer once the streamed lines are on screen.
+effect fn finish_answer(opts: options.Options, r: model.Reply, printed: Int) -> Unit =
+  if not opts.live then println(convo.final_text(r))
+  else {
+    let rest = string.drop(r.content, printed)
+    if string.trim(rest) != "" then println((if printed == 0 then "\n" else "") + convo.answer_lines(opts.ui, rest, printed == 0))
+    else if printed == 0 then println("\n" + convo.answer_lines(opts.ui, convo.final_text(r), true))
+  }
+
+// With COMIDE_COST_FILE set, the session's cost so far is written there after every step.
+// A benchmark stops comide at a wall-clock cap, and a stopped comide prints no footer:
+// without this, the steps it paid for before the cap were recorded as nothing.
+effect fn record_cost(total: Float) -> Unit = {
+  let path = env.get("COMIDE_COST_FILE") ?? ""
+  if path != "" then { let _ = fs.write_text(path, convo.usd(total) + "\n") }
+}

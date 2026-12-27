@@ -1,0 +1,60 @@
+// What a language's own toolchain tells about it, for a model that does not know the
+// language well: the reference tool.
+//
+// The first person to ask for Almide watched the model search the project for what Almide
+// might be; the second, with the toolchain's commands named, watched fifteen steps to
+// FizzBuzz, because the commands list functions and not syntax. So the syntax a first
+// program needs is kept here as one program (ci/check.sh takes it out of the tool's answer
+// and gives it to the compiler), and the standard library is asked of the toolchain.
+
+import process
+import self.toolkit
+import self.primer
+
+// language, the program that must be on PATH, and what is said when no module is named.
+let LANGUAGES: List[(String, String, String)] = [("almide", "almide", primer.ALMIDE_NOTE)]
+
+effect fn on_path(bin: String) -> Bool = match process.output(process.ProcessCommand { cmd: "bash", args: ["-c", "command -v " + bin] }) {
+  ok(st) => st.code == 0,
+  err(_) => false,
+}
+
+// The languages whose toolchain is on PATH.
+effect fn installed() -> List[String] = {
+  var out: List[String] = []
+  for l in LANGUAGES { if on_path(l.1)! then list.push(out, l.0) else () }
+  out
+}
+
+// A module name is letters, digits and `_`: it goes on a command line.
+fn plain(name: String) -> Bool = name != "" and list.all(string.to_list(name), (c) => string.is_alphanumeric(c) or c == "_")
+
+// One module of the standard library, without the names that begin with `__` (the
+// module's own workings: 7 of the first 10 lines of `almide query stdlib` were those).
+effect fn almide_module(part: String) -> toolkit.ToolResult =
+  if not plain(part) then toolkit.failed("a module is one name, such as string, list, int, map, fs or json", "not a module name")
+  else match process.output(process.ProcessCommand { cmd: "almide", args: ["query", "outline", "@stdlib/" + part], timeout_ms: 15000 }) {
+    err(e) => toolkit.failed("almide could not be asked: " + e, "almide did not answer"),
+    ok(st) => {
+      let lines = list.filter(string.split(st.stdout, "\n"), (l) => string.trim(l) != "" and not string.contains(l, "." + "__"))
+      if st.code != 0 or list.is_empty(lines) then toolkit.failed("there is no standard library module called " + part + ". Some that exist: string, list, int, float, map, set, option, result, value, json, fs, io, env, process, http, regex, datetime, bytes.", "no such module")
+      else toolkit.said(list.join(lines, "\n"), int.to_string(list.len(lines)) + " functions")
+    },
+  }
+
+effect fn look(a: Value) -> toolkit.ToolResult = {
+  let language = string.to_lower(string.trim(toolkit.str_arg(a, "language")))
+  let part = string.trim(toolkit.str_arg(a, "module"))
+  match list.find(LANGUAGES, (l) => l.0 == language) {
+    none => toolkit.failed("there is no reference for " + language + " here. There is one for: " + list.join(list.map(LANGUAGES, (l) => l.0), ", "), "no reference"),
+    some(l) => if not on_path(l.1)! then toolkit.failed(l.1 + " is not installed on this machine", "not installed")
+      else if part == "" then toolkit.said(l.2, "the syntax, as one program")
+      else almide_module(part)!,
+  }
+}
+
+test "a module name is one plain word" {
+  assert(plain("string"))
+  assert(not plain("string; rm -rf /"))
+  assert(not plain(""))
+}
