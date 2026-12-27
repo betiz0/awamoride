@@ -3,3 +3,11 @@
 *.tmp
 .DS_Store
 __pycache__/
+
+# Per-developer settings of coding agents
+.claude/
+.codex/
+.spirits/
+.pi/
+.comide/
+.agents/
