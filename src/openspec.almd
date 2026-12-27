@@ -1,0 +1,370 @@
+// OpenSpec: the workflow this project is developed on, brought into comide the way
+// spirits brings it into pi (packages/spirits/src/harness/openspec/).
+//
+//   - the CLI is detected: `openspec --version`, run with OPENSPEC_TELEMETRY=0, and only
+//     2.1.0 and above counts as installed.
+//   - `/opsx-*` is offered where the OpenSpec skill it names is loaded. Its text is that
+//     skill's own SKILL.md, read when the command is used, so no part of it is copied here.
+//   - a project with no `openspec/` is asked once, on a terminal, whether to run
+//     `openspec init --scope project --tools agents`.
+//
+// Nothing here is needed for the rest of comide: with no CLI, or an old one, the session
+// starts as it did.
+
+import fs
+import json
+import env
+import process
+import self.ui
+import self.editor
+import self.skills
+
+// The lowest version that has `openspec init --scope`.
+let OPENSPEC_MIN_VERSION = "2.1.0"
+// Every call of `openspec` is made with OPENSPEC_TELEMETRY=0: Awamoride sends no usage.
+// `process.ProcessCommand` has no `env`, so the variable is written into the `bash -c`
+// line, the way comide already looks for a program (`command -v ctxgate`).
+let OPENSPEC_ENV = "OPENSPEC_TELEMETRY"
+let OPENSPEC_TELEMETRY = "0"
+// How long one call of `openspec` may take (spirits gives both calls the same).
+let OPENSPEC_TIMEOUT_S = 15
+
+// `/opsx-*` and the OpenSpec skill each names, in the order of spirits' STEP_DEFINITIONS
+// (packages/spirits/src/constants.ts).
+let STEP_DEFINITIONS = [
+  ("opsx-propose", "openspec-propose"),
+  ("opsx-new", "openspec-new-change"),
+  ("opsx-continue", "openspec-continue-change"),
+  ("opsx-ff", "openspec-ff-change"),
+  ("opsx-apply", "openspec-apply-change"),
+  ("opsx-verify", "openspec-verify-change"),
+  ("opsx-archive", "openspec-archive-change"),
+  ("opsx-bulk-archive", "openspec-bulk-archive-change"),
+  ("opsx-sync", "openspec-sync-specs"),
+  ("opsx-update", "openspec-update-change"),
+  ("opsx-explore", "openspec-explore"),
+  ("opsx-onboard", "openspec-onboard"),
+]
+
+// A line each for the menu and for /help.
+let STEP_ABOUT = [
+  ("opsx-propose", "propose an OpenSpec change with its artifacts"),
+  ("opsx-new", "start a new OpenSpec change"),
+  ("opsx-continue", "go on with an OpenSpec change"),
+  ("opsx-ff", "fast-forward through an OpenSpec change's artifacts"),
+  ("opsx-apply", "implement the tasks of an OpenSpec change"),
+  ("opsx-verify", "check an OpenSpec change against its artifacts"),
+  ("opsx-archive", "archive a finished OpenSpec change"),
+  ("opsx-bulk-archive", "archive several finished OpenSpec changes"),
+  ("opsx-sync", "sync a change's specs into the main specs"),
+  ("opsx-update", "revise an OpenSpec change's plan"),
+  ("opsx-explore", "think an OpenSpec idea through"),
+  ("opsx-onboard", "walk through one OpenSpec cycle"),
+]
+
+fn about(step: String) -> String = match list.find(STEP_ABOUT, (row) => row.0 == step) {
+  some(row) => row.1,
+  none => "OpenSpec: " + step,
+}
+
+// The `/opsx-*` whose skill is loaded: the name and a line each. A step whose skill is
+// not loaded is not offered, so a person is never sent to a skill that is not there.
+fn commands(loaded: List[String]) -> List[(String, String)] =
+  list.map(list.filter(STEP_DEFINITIONS, (row) => list.contains(loaded, row.1)), (row) => ("/" + row.0, about(row.0)))
+
+// The lines /help adds, one per command on offer.
+fn help_lines(loaded: List[String]) -> List[String] =
+  list.map(commands(loaded), (c) => "  " + string.pad_end(c.0, 19, " ") + c.1)
+
+// The skill an `/opsx-*` names, when it is one of the twelve. A name that is not a command
+// is taken as a skill's own, so a caller may give either.
+fn skill_of(step: String) -> String? = match list.find(STEP_DEFINITIONS, (row) => "/" + row.0 == step) {
+  some(row) => some(row.1),
+  none => none,
+}
+
+// ---- the CLI -------------------------------------------------------------------------
+
+// The version a call printed: the first line, when it is exactly `major.minor.patch`.
+fn version_of(text: String) -> List[Int]? = {
+  let line = string.trim(list.first(string.split(string.trim(text), "\n")) ?? "")
+  match numbers(string.split(line, ".")) {
+    some(ns) => if list.len(ns) == 3 then some(ns) else none,
+    none => none,
+  }
+}
+
+fn numbers(parts: List[String]) -> List[Int]? = {
+  var out: List[Int] = []
+  var all = true
+  for p in parts {
+    if all then {
+      match int.parse(string.trim(p)) {
+        ok(n) => { list.push(out, n) },
+        err(_) => { all = false },
+      }
+    }
+  }
+  if all then some(out) else none
+}
+
+fn min_version() -> List[Int] = version_of(OPENSPEC_MIN_VERSION) ?? [2, 1, 0]
+
+// `v` is `min` or above, compared part by part.
+fn at_least(v: List[Int], min: List[Int]) -> Bool = {
+  var i = 0
+  var out = true
+  var going = true
+  while going and i < list.len(v) and i < list.len(min) {
+    let a = list.get(v, i) ?? 0
+    let b = list.get(min, i) ?? 0
+    if a != b then { out = a > b; going = false }
+    i = i + 1
+  }
+  out
+}
+
+// What a call of `openspec --version` says: installed only when it ran, ended well, and
+// printed a version of the lowest one or above. A version that cannot be read is not
+// installed, so a change in the output's shape does not pass for an old one.
+fn installed(result: Result[process.ProcessStatus, String]) -> Bool =
+  match result {
+    err(_) => false,
+    ok(st) => if st.code != 0 then false else match version_of(st.stdout) {
+      some(v) => at_least(v, min_version()),
+      none => false,
+    },
+  }
+
+// Whether OpenSpec is installed here. One call, with a deadline, and no usage sent.
+effect fn detect() -> Bool =
+  installed(process.output(process.ProcessCommand {
+    cmd: "bash",
+    args: ["-c", OPENSPEC_ENV + "=" + OPENSPEC_TELEMETRY + " openspec --version"],
+    timeout_ms: OPENSPEC_TIMEOUT_S * 1000 }))
+
+// ---- the request ---------------------------------------------------------------------
+
+// The text of an `/opsx-*` request: the skill's own SKILL.md, with the person's input
+// after it. Read now, so a skill changed since the start is read as it is, and nothing
+// of it is written into this file.
+effect fn request(all: List[(String, String)], name: String, arg: String) -> Result[String, String] =
+  match list.find(all, (row) => row.0 == (skill_of(name) ?? name)) {
+    none => err("There is no skill called " + name + ". The skills are: "
+      + (if list.is_empty(all) then "(none)" else list.join(list.map(all, (row) => row.0), ", "))),
+    some(row) => match fs.read_text(row.1) {
+      err(e) => err("The skill " + name + " could not be read: " + e),
+      ok(text) => ok(skills.body(text) + "\n\n" + arg),
+    },
+  }
+
+// ---- the project's root --------------------------------------------------------------
+
+fn parent_of(p: String) -> String = {
+  let parts = string.split(p, "/")
+  if list.len(parts) <= 1 then p
+  else {
+    let joined = list.join(list.reverse(list.drop(list.reverse(parts), 1)), "/")
+    if joined == "" then "/" else joined
+  }
+}
+
+// Whether `dir` and its ancestors have no `openspec/` directory: the project has not been
+// initialised for OpenSpec.
+effect fn root_absent(dir: String) -> Bool = {
+  var here = string.trim(dir)
+  var absent = true
+  var going = true
+  while going {
+    if here == "" or here == "/" then going = false
+    else if fs.is_dir(here + "/openspec") then { absent = false; going = false }
+    else {
+      let up = parent_of(here)
+      if up == here then going = false
+      else here = up
+    }
+  }
+  absent
+}
+
+// ---- the refusal, kept ---------------------------------------------------------------
+
+// Where a refusal is kept: beside the other things comide writes for a person
+// (settings.almd's trust copies).
+fn refused_file(home: String) -> String = home + "/.comide/openspec-refused.json"
+
+effect fn kept(file: String) -> List[String] =
+  match fs.read_text(file) {
+    err(_) => [],
+    ok(text) => match json.parse(text) {
+      err(_) => [],
+      ok(doc) => list.filter_map(value.as_array(doc) ?? [], (m) => match value.as_string(m) { ok(x) => some(x), err(_) => none }),
+    },
+  }
+
+// Whether this project has been refused before, and is not asked again.
+effect fn refused(file: String, dir: String) -> Bool = list.contains(kept(file)!, dir)
+
+// A refusal, written down. The file is a JSON list of the projects refused.
+effect fn record(file: String, dir: String) -> Unit = {
+  let all = kept(file)!
+  let next = if list.contains(all, dir) then all else all + [dir]
+  let _ = fs.mkdir_p(parent_of(file))!
+  let _ = fs.write_text(file, json.stringify(value.array(list.map(next, (x) => value.string(x)))))!
+  ()
+}
+
+// ---- the offer -----------------------------------------------------------------------
+
+fn quoted(s: String) -> String = "'" + string.replace(s, "'", "'\\''") + "'"
+
+// The line that runs `openspec init` here, with no usage sent and the project as its
+// argument.
+fn init_command(root: String) -> String =
+  OPENSPEC_ENV + "=" + OPENSPEC_TELEMETRY + " openspec init --scope project --tools agents " + quoted(root)
+
+// `openspec init` here, once. Its output is what the person is told.
+effect fn run_init(root: String) -> (Int, String) =
+  match process.output(process.ProcessCommand {
+    cmd: "bash",
+    args: ["-c", init_command(root)],
+    timeout_ms: OPENSPEC_TIMEOUT_S * 1000 }) {
+    ok(st) => (st.code, string.trim_end(st.stdout + (if string.trim(st.stderr) == "" then "" else "\n" + st.stderr))),
+    err(e) => (-1, e),
+  }
+
+// Ask once, on a terminal, whether to initialise OpenSpec here. Nothing is done when the
+// session is not a terminal, OpenSpec is not installed, the project has an `openspec/`, or
+// it was refused before. `answer` is a choice already made (0: yes, -1: no); none asks
+// with the menu. Agreed, `openspec init` runs once and its result is said once; refused,
+// it is written down so the next start does not ask again.
+effect fn offer(u: ui.Ui, present: Bool, tui: Bool, root: String, file: String, answer: Int?) -> Unit =
+  if not present then ()
+  else if not tui then ()
+  else if not (root_absent(root)!) then ()
+  else if refused(file, root)! then ()
+  else {
+    let pick = match answer {
+      some(p) => p,
+      none => editor.choose(u, "Initialise OpenSpec here (openspec init --scope project --tools agents)?", ["Yes", "No"])!
+    }
+    if pick == 0 then {
+      let (code, out) = run_init(root)!
+      if code == 0 then println(ui.note_line(u, "OpenSpec is set up here: " + root))
+      else println(ui.note_line(u, "openspec init did not finish: " + (if string.trim(out) == "" then "exit " + int.to_string(code) else string.trim(out))))
+    }
+    else record(file, root)!
+  }
+
+test "the table is the twelve steps of spirits' STEP_DEFINITIONS" {
+  assert_eq(list.len(STEP_DEFINITIONS), 12)
+  assert_eq(list.find(STEP_DEFINITIONS, (row) => row.0 == "opsx-apply"), some(("opsx-apply", "openspec-apply-change")))
+  assert_eq(list.find(STEP_DEFINITIONS, (row) => row.0 == "opsx-bulk-archive"), some(("opsx-bulk-archive", "openspec-bulk-archive-change")))
+}
+
+test "only the loaded skills' commands are offered" {
+  assert_eq(list.map(commands(["openspec-propose", "openspec-apply-change"]), (c) => c.0), ["/opsx-propose", "/opsx-apply"])
+  assert_eq(list.map(commands(["openspec-ff-change"]), (c) => c.0), ["/opsx-ff"])
+  assert(list.is_empty(commands([])))
+  assert(list.is_empty(commands(["something-else"])))
+}
+
+test "the help lines are one per command on offer" {
+  assert(list.is_empty(help_lines([])))
+  let lines = help_lines(["openspec-propose"])
+  assert_eq(list.len(lines), 1)
+  assert(string.contains(list.first(lines) ?? "", "/opsx-propose"))
+  assert(string.contains(list.first(lines) ?? "", about("opsx-propose")))
+}
+
+test "a version of 2.1.0 or above is installed, and the rest is not" {
+  assert(not installed(err("no such program")))
+  assert(not installed(ok(process.ProcessStatus { code: 1, stdout: "2.4.2", stderr: "" })))
+  assert(not installed(ok(process.ProcessStatus { code: 0, stdout: "openspec 2.4.2", stderr: "" })))
+  assert(not installed(ok(process.ProcessStatus { code: 0, stdout: "2.0.4", stderr: "" })))
+  assert(installed(ok(process.ProcessStatus { code: 0, stdout: "2.1.0", stderr: "" })))
+  assert(installed(ok(process.ProcessStatus { code: 0, stdout: "2.4.2\n", stderr: "" })))
+}
+
+test "a project has no OpenSpec root until openspec/ is there" {
+  let dir = fs.create_temp_dir("openspec-root")!
+  assert(root_absent(dir)!)
+  fs.mkdir_p(dir + "/openspec")!
+  assert(not (root_absent(dir)!))
+  let _ = fs.remove_all(dir)
+}
+
+test "a refusal is kept, and the second time it is known" {
+  let dir = fs.create_temp_dir("openspec-refuse")!
+  let file = refused_file(dir)
+  assert(not (refused(file, "/w/p")!))
+  record(file, "/w/p")!
+  assert(refused(file, "/w/p")!)
+  assert(not (refused(file, "/w/other")!))
+  let _ = fs.remove_all(dir)
+}
+
+test "an /opsx-* request is the skill's body and the input, and a skill that cannot be read says why" {
+  let dir = fs.create_temp_dir("openspec-request")!
+  fs.mkdir_p(dir + "/openspec-propose")!
+  fs.write_text(dir + "/openspec-propose/SKILL.md", "---\nname: openspec-propose\n---\n\nDo the thing.\n")!
+  let all = [("openspec-propose", dir + "/openspec-propose/SKILL.md")]
+  assert_eq(request(all, "openspec-propose", "add-example")!, "Do the thing.\n\nadd-example")
+  let _ = fs.remove_all(dir + "/openspec-propose")
+  match request(all, "openspec-propose", "x") {
+    ok(_) => assert(false),
+    err(e) => {
+      assert(string.contains(e, "openspec-propose"))
+      assert(string.contains(e, "could not be read"))
+    },
+  }
+  let _ = fs.remove_all(dir)
+}
+
+test "the offer runs init once when agreed, and writes a refusal down" {
+  let dir = fs.create_temp_dir("openspec-offer")!
+  let u = ui.Ui { color: false, width: 72 }
+  let file = refused_file(dir)
+  // The command it runs, with no usage sent and the project as its argument.
+  assert_eq(init_command(dir + "/proj"), "OPENSPEC_TELEMETRY=0 openspec init --scope project --tools agents '" + dir + "/proj'")
+  // Nothing is done when the session is not a terminal, OpenSpec is not installed, the
+  // project has an openspec/, or it was refused before.
+  offer(u, true, false, dir + "/a", file, none)!
+  offer(u, false, true, dir + "/b", file, none)!
+  fs.mkdir_p(dir + "/c/openspec")!
+  offer(u, true, true, dir + "/c", file, none)!
+  assert(not (refused(file, dir + "/a")!))
+  assert(not (refused(file, dir + "/b")!))
+  assert(not (refused(file, dir + "/c")!))
+  // Refused: nothing runs, and it is written down, so the next start does not ask again.
+  offer(u, true, true, dir + "/d", file, some(-1))!
+  assert(refused(file, dir + "/d")!)
+  offer(u, true, true, dir + "/d", file, some(-1))!
+  assert(refused(file, dir + "/d")!)
+  // Agreed: `openspec init` runs once, with the project as its argument. The fake is put
+  // on PATH. A child does not see a variable set here on the wasm lane, so where it does
+  // not, the run is not made (the real `openspec` would be) and the command is checked
+  // through init_command instead.
+  let probe = dir + "/probe"
+  env.set("OPENSPEC_PROBE", "yes")!
+  let _ = process.output(process.ProcessCommand { cmd: "bash", args: ["-c", "echo \"$OPENSPEC_PROBE\" > " + probe], timeout_ms: 5000 })!
+  if string.trim(fs.read_text(probe) ?? "") == "yes" then {
+    let bin = dir + "/bin"
+    let log = dir + "/log"
+    fs.mkdir_p(bin)!
+    fs.write_text(bin + "/openspec", "#!/bin/sh\necho \"$@\" >> '" + log + "'\n")!
+    let _ = process.exec("chmod", ["+x", bin + "/openspec"])!
+    let old = env.get("PATH") ?? ""
+    env.set("PATH", bin + ":" + old)!
+    let proj = dir + "/proj"
+    fs.mkdir_p(proj)!
+    offer(u, true, true, proj, file, some(0))!
+    assert_eq(string.trim(fs.read_text(log) ?? ""), "init --scope project --tools agents " + proj)
+    // The project has an openspec/ now: the next start does nothing.
+    fs.mkdir_p(proj + "/openspec")!
+    offer(u, true, true, proj, file, some(0))!
+    assert_eq(list.len(string.split(string.trim(fs.read_text(log) ?? ""), "\n")), 1)
+    env.set("PATH", old)!
+  }
+  let _ = fs.remove_all(dir)
+}

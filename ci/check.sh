@@ -13,6 +13,14 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 # The person's own settings and keys are not part of what is checked.
 export XDG_CONFIG_HOME="$tmp/config"
+# No OpenSpec CLI for the cases below: a project with no openspec/ would otherwise be asked
+# about initialising it, and the keys the terminal cases type would go to that menu. The
+# OpenSpec cases put a fake of their own first on PATH.
+mkdir -p "$tmp/no-openspec"
+printf '#!/bin/sh\nexit 127\n' > "$tmp/no-openspec/openspec"
+chmod +x "$tmp/no-openspec/openspec"
+PATH="$tmp/no-openspec:$PATH"
+export PATH
 
 say()  { printf '%s\n' "$*"; }
 bad()  { say "FAIL: $*"; fails=$((fails + 1)); }
@@ -834,6 +842,132 @@ rm -f "$tmp"/cfake/request-*
 printf '%s\n' '/resume' "/resume $kept" '/exit' | talk > "$tmp/c3.txt"
 has "/resume lists the project's earlier conversations" "$kept .*change the files" "$tmp/c3.txt"
 has "/resume ID goes on with one" "going on with the conversation of .*change the files" "$tmp/c3.txt"
+
+say "== OpenSpec: /opsx-* where its skill is loaded"
+# A fake `openspec` on PATH: `--version` says 2.4.2, and every call is written to
+# $OPENSPEC_LOG with the value of OPENSPEC_TELEMETRY it was given. The project has a skill
+# named for one of the twelve steps, so its `/opsx-*` is offered; the skill's text is over
+# 12,000 characters, and the whole of it must reach the model, with the input after it.
+rm -rf "$tmp/obin" "$tmp/olog" "$tmp/os" "$tmp/ohome" "$tmp/ofake"
+mkdir -p "$tmp/obin" "$tmp/os/.claude/skills/openspec-propose" "$tmp/ohome" "$tmp/ofake"
+python3 - "$tmp/obin/openspec" <<'EOF'
+import sys
+open(sys.argv[1], "w").write(
+    "#!/bin/sh\n"
+    "echo \"$OPENSPEC_TELEMETRY $@\" >> \"$OPENSPEC_LOG\"\n"
+    "case \"$1\" in\n"
+    "  --version) echo 2.4.2 ;;\n"
+    "  init) exit ${OPENSPEC_INIT_CODE:-0} ;;\n"
+    "esac\n")
+EOF
+chmod +x "$tmp/obin/openspec"
+python3 - "$tmp/os/.claude/skills/openspec-propose/SKILL.md" <<'EOF'
+import sys
+body = "Read the change and propose it.\n" + ("step by step, " * 1400) + "\nTHE END OF THE SKILL\n"
+open(sys.argv[1], "w").write("---\nname: openspec-propose\ndescription: Propose a change.\n---\n\n" + body)
+EOF
+python3 - "$tmp/ofake" <<'EOF'
+import json, sys
+def say(commands, done=False, analysis="a"):
+    return {"content": json.dumps({"analysis": analysis, "plan": "p", "commands": commands, "task_complete": done})}
+for i, r in enumerate([say([], True, "Proposed."), say([], True, "Yes.")], 1):
+    json.dump(r, open(f"{sys.argv[1]}/reply-{i}.json", "w"))
+EOF
+otalk() { HOME="$tmp/ohome" XDG_CONFIG_HOME="$tmp/ohome/.config" PATH="$tmp/obin:$PATH" OPENSPEC_LOG="$tmp/olog" \
+  LOCAL_BASE_URL=http://127.0.0.1:9/v1 LOCAL_API_KEY=none COMIDE_SEARXNG_URL=http://127.0.0.1:9 COMIDE_FAKE="$tmp/ofake" \
+  "$here/comide" --yes --model local:stand-in --root "$tmp/os" 2>&1 | sed 's/'"$(printf '\033')"'\[[0-9;]*m//g'; }
+printf '%s\n' '/help' '/opsx-propose add-example' '/exit' | otalk > "$tmp/os1.txt"
+has "a project with the skill lists /opsx-propose in /help, with a line of its own" "/opsx-propose *propose an OpenSpec change with its artifacts" "$tmp/os1.txt"
+python3 - "$tmp/ofake" > "$tmp/os1.out" <<'EOF'
+import json, sys
+last = [m["content"] for m in json.load(open(sys.argv[1] + "/request-1.json"))["messages"] if m["role"] == "user"][-1]
+print("whole", "THE END OF THE SKILL" in last, len(last) > 12000)
+print("arg", last.rstrip().endswith("add-example"))
+EOF
+has "the whole of a skill's text, over 12,000 characters, reaches the model" "^whole True True$" "$tmp/os1.out"
+has "and the input is left after it" "^arg True$" "$tmp/os1.out"
+
+rm -f "$tmp"/ofake/request-*
+printf '%s\n' '/opsx-ff' '/opsx-nope' '/exit' | otalk > "$tmp/os2.txt"
+has "an /opsx-* whose skill is not loaded is an unknown command" "no command /opsx-ff" "$tmp/os2.txt"
+has "and so is one that is not in the table" "no command /opsx-nope" "$tmp/os2.txt"
+if [ -e "$tmp/ofake/request-1.json" ]; then bad "and neither sends a request"; else say "ok: and neither sends a request"; fi
+
+say "== OpenSpec: the CLI is looked for once, and a request that is not a terminal asks nothing"
+# `comide -p` is not a terminal: nothing is offered, though the CLI is there and the project
+# has no openspec/. The CLI is looked for once, with no usage sent.
+rm -rf "$tmp/os3" "$tmp/olog3"; mkdir -p "$tmp/os3"
+rm -f "$tmp"/ofake/request-*
+HOME="$tmp/ohome" XDG_CONFIG_HOME="$tmp/ohome/.config" PATH="$tmp/obin:$PATH" OPENSPEC_LOG="$tmp/olog3" \
+  LOCAL_BASE_URL=http://127.0.0.1:9/v1 LOCAL_API_KEY=none COMIDE_SEARXNG_URL=http://127.0.0.1:9 COMIDE_FAKE="$tmp/ofake" \
+  ./comide -p "hello" --yes --model local:stand-in --root "$tmp/os3" < /dev/null > "$tmp/os3.out" 2> "$tmp/os3.err"
+same "exit 0" "0" "$?"
+same "the CLI is looked for once, with no usage sent, and nothing is asked" "0 --version" "$(cat "$tmp/olog3")"
+if grep -q "Initialise OpenSpec" "$tmp/os3.out"; then bad "and the offer is not made"; else say "ok: and the offer is not made"; fi
+
+# Without the CLI at all (a fake that ends as a program not found does): the conversation is
+# as it was.
+rm -rf "$tmp/obin127" "$tmp/olog127" "$tmp/os4"; mkdir -p "$tmp/obin127" "$tmp/os4"
+python3 - "$tmp/obin127/openspec" <<'EOF'
+import sys
+open(sys.argv[1], "w").write("#!/bin/sh\necho \"$OPENSPEC_TELEMETRY $@\" >> \"$OPENSPEC_LOG\"\nexit 127\n")
+EOF
+chmod +x "$tmp/obin127/openspec"
+rm -f "$tmp"/ofake/request-*
+HOME="$tmp/ohome" XDG_CONFIG_HOME="$tmp/ohome/.config" PATH="$tmp/obin127:$PATH" OPENSPEC_LOG="$tmp/olog127" \
+  LOCAL_BASE_URL=http://127.0.0.1:9/v1 LOCAL_API_KEY=none COMIDE_SEARXNG_URL=http://127.0.0.1:9 COMIDE_FAKE="$tmp/ofake" \
+  ./comide -p "hello" --yes --model local:stand-in --root "$tmp/os4" < /dev/null > "$tmp/os4.out" 2> "$tmp/os4.err"
+same "exit 0" "0" "$?"
+has "the answer is printed" "Proposed." "$tmp/os4.out"
+same "the CLI is looked for once, and nothing is run" "0 --version" "$(cat "$tmp/olog127")"
+
+say "== OpenSpec: on a terminal, the offer runs init once"
+# In a pseudo-terminal the offer is made; agreeing runs `openspec init` once, with the
+# project as its argument and no usage sent. When init does not finish, the person is told,
+# and the conversation goes on.
+rm -rf "$tmp/os5" "$tmp/olog5"; mkdir -p "$tmp/os5"
+rm -f "$tmp"/ofake/request-*
+( cd "$tmp/os5" && HOME="$tmp/ohome" XDG_CONFIG_HOME="$tmp/ohome/.config" PATH="$tmp/obin:$PATH" OPENSPEC_LOG="$tmp/olog5" \
+    LOCAL_BASE_URL=http://127.0.0.1:9/v1 LOCAL_API_KEY=none COMIDE_SEARXNG_URL=http://127.0.0.1:9 COMIDE_NOTIFY=0 COMIDE_FAKE="$tmp/ofake" \
+    python3 "$here/ci/pty-drive.py" 25 '1@3,hello@6,\r@6.5,\x03@12,\x03@12.4' -- "$here/comide" --yes --model local:stand-in > "$tmp/os5.raw" 2>&1 )
+has "the offer is made on a terminal" "Initialise OpenSpec" "$tmp/os5.raw"
+has "agreeing runs init, with no usage sent and the project as its argument" "0 init --scope project --tools agents $tmp/os5" "$tmp/olog5"
+same "and it is run once" "1" "$(grep -c 'init --scope' "$tmp/olog5")"
+if [ -e "$tmp/ofake/request-1.json" ]; then say "ok: and the conversation goes on"; else bad "and the conversation goes on"; fi
+
+rm -rf "$tmp/os6" "$tmp/olog6"; mkdir -p "$tmp/os6"
+rm -f "$tmp"/ofake/request-*
+( cd "$tmp/os6" && HOME="$tmp/ohome" XDG_CONFIG_HOME="$tmp/ohome/.config" PATH="$tmp/obin:$PATH" OPENSPEC_LOG="$tmp/olog6" OPENSPEC_INIT_CODE=1 \
+    LOCAL_BASE_URL=http://127.0.0.1:9/v1 LOCAL_API_KEY=none COMIDE_SEARXNG_URL=http://127.0.0.1:9 COMIDE_NOTIFY=0 COMIDE_FAKE="$tmp/ofake" \
+    python3 "$here/ci/pty-drive.py" 25 '1@3,hello@6,\r@6.5,\x03@12,\x03@12.4' -- "$here/comide" --yes --model local:stand-in > "$tmp/os6.raw" 2>&1 )
+has "when init does not finish, the person is told" "openspec init did not finish" "$tmp/os6.raw"
+if [ -e "$tmp/ofake/request-1.json" ]; then say "ok: and the conversation goes on all the same"; else bad "and the conversation goes on all the same"; fi
+
+say "== OpenSpec: declined once, it is not asked again"
+rm -rf "$tmp/os7" "$tmp/olog7" "$tmp/ohome7"; mkdir -p "$tmp/os7" "$tmp/ohome7"
+( cd "$tmp/os7" && HOME="$tmp/ohome7" XDG_CONFIG_HOME="$tmp/ohome7/.config" PATH="$tmp/obin:$PATH" OPENSPEC_LOG="$tmp/olog7" \
+    LOCAL_BASE_URL=http://127.0.0.1:9/v1 LOCAL_API_KEY=none COMIDE_SEARXNG_URL=http://127.0.0.1:9 COMIDE_NOTIFY=0 COMIDE_FAKE="$tmp/ofake" \
+    python3 "$here/ci/pty-drive.py" 20 '2@3,\x03@8,\x03@8.4' -- "$here/comide" --yes --model local:stand-in > "$tmp/os7a.raw" 2>&1 )
+has "declining is written down" "$tmp/os7" "$tmp/ohome7/.comide/openspec-refused.json"
+( cd "$tmp/os7" && HOME="$tmp/ohome7" XDG_CONFIG_HOME="$tmp/ohome7/.config" PATH="$tmp/obin:$PATH" OPENSPEC_LOG="$tmp/olog7" \
+    LOCAL_BASE_URL=http://127.0.0.1:9/v1 LOCAL_API_KEY=none COMIDE_SEARXNG_URL=http://127.0.0.1:9 COMIDE_NOTIFY=0 COMIDE_FAKE="$tmp/ofake" \
+    python3 "$here/ci/pty-drive.py" 15 'hello@4,\r@4.5,\x03@9,\x03@9.4' -- "$here/comide" --yes --model local:stand-in > "$tmp/os7b.raw" 2>&1 )
+if grep -q "Initialise OpenSpec" "$tmp/os7b.raw"; then bad "and the next start does not ask again"; else say "ok: and the next start does not ask again"; fi
+if grep -q "init --scope" "$tmp/olog7"; then bad "and runs nothing"; else say "ok: and runs nothing"; fi
+
+say "== OpenSpec: comide's own calls send no usage, and the person's variable is left"
+# Started with OPENSPEC_TELEMETRY=1: comide's call of `openspec` still sends 0, the person's
+# own `!printenv` sees 1, and the project's OpenSpec config is as it was.
+rm -rf "$tmp/os8" "$tmp/olog8"; mkdir -p "$tmp/os8/openspec"
+printf 'schema: spec-driven\n' > "$tmp/os8/openspec/config.yaml"
+cp "$tmp/os8/openspec/config.yaml" "$tmp/os8.before"
+otalk8() { HOME="$tmp/ohome" XDG_CONFIG_HOME="$tmp/ohome/.config" PATH="$tmp/obin:$PATH" OPENSPEC_LOG="$tmp/olog8" OPENSPEC_TELEMETRY=1 \
+  LOCAL_BASE_URL=http://127.0.0.1:9/v1 LOCAL_API_KEY=none COMIDE_SEARXNG_URL=http://127.0.0.1:9 COMIDE_FAKE="$tmp/ofake" \
+  "$here/comide" --yes --model local:stand-in --root "$tmp/os8" 2>&1 | sed 's/'"$(printf '\033')"'\[[0-9;]*m//g'; }
+printf '%s\n' '!printenv OPENSPEC_TELEMETRY' '/exit' | otalk8 > "$tmp/os8.out"
+same "comide's own call sends 0, though the session was started with 1" "0 --version" "$(cat "$tmp/olog8")"
+has "the person's own command still sees 1" "^❯ *1$" "$tmp/os8.out"
+same "and the project's OpenSpec config is as it was" "$(cat "$tmp/os8.before")" "$(cat "$tmp/os8/openspec/config.yaml")"
 
 say "== cells of Almide: run once, and kept from one to the next"
 if command -v "$almide" > /dev/null 2>&1; then

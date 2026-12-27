@@ -207,6 +207,10 @@ let HELP = """
 
 fn help(u: Ui) -> String = dim(u, HELP)
 
+// The lines a command adds to the help, each dimmed like the rest.
+fn help_extra(u: Ui, lines: List[String]) -> String =
+  if list.is_empty(lines) then "" else "\n" + list.join(list.map(lines, (l) => dim(u, l)), "\n")
+
 test "colour is a choice, and the same text survives without it" {
   let plain = Ui { color: false, width: 72 }
   assert_eq(call_line(plain, "read", "a.py"), "⏺ read(a.py)")

@@ -120,6 +120,12 @@ comide は最初の頼みごとの前に、プロジェクトがエージェン�
 `~/.config/comide/skills`、`~/.claude/skills`、`$COMIDE_SKILLS` のディレクトリ（`:` 区切り）です。
 同じ名前のスキルは、先に見つかったものを使います。
 
+OpenSpec のスキルが読み込まれていると、`/opsx-*` が使えます。打ったスキルの本文全体と、
+そこへ付けた入力を 1 つの依頼にしてモデルへ送ります。起動時には `openspec --version` を
+確かめ、2.1.0 以上なら使えます。`openspec/` の無いプロジェクトでは、対話する端末で
+1 回だけ、`openspec init --scope project --tools agents` を実行するか尋ねます。
+comide が `openspec` を呼ぶのは `OPENSPEC_TELEMETRY=0` を付けてで、利用状況は送りません。
+
 ## 長い会話
 
 会話が長くなると、古いツール出力は冒頭の数行に切り詰めます。それでも足りず、
