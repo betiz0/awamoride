@@ -32,6 +32,16 @@ until they pass.
 
 ## Setup
 
+On Linux x86_64 this is all it takes (no root):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/O6lvl4/awamoride/main/scripts/install.sh | sh
+```
+
+`VERSION=0.1.0` installs that version, `--uninstall` removes it. It goes in
+`~/.awamoride/` and leaves `~/.comide` and `~/.config/comide` alone. Below is the way
+for those who build from source.
+
 1. **Almide** 0.70.0 or later.
 2. **golemide 0.2.0 or later** on `PATH`. comide's edits and `solve` go through it,
    and it says at startup when golemide is missing or too old.

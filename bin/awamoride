@@ -1,0 +1,33 @@
+#!/bin/sh
+# Launches awamoride: the comide binary of this distribution, with the golemide that
+# ships beside it in libexec/.
+#
+#   awamoride --version   awamoride's version, and comide's under it
+#   awamoride ...         everything else goes to bin/comide, which puts the terminal
+#                         back however the conversation ends
+#
+# The distribution is found by following symlinks, as bin/comide does, so a link in
+# ~/.awamoride/bin/awamoride (or anywhere else) still finds its own tree.
+self=$0
+while [ -L "$self" ]; do
+  link=$(readlink "$self")
+  case $link in /*) self=$link ;; *) self=$(dirname "$self")/$link ;; esac
+done
+here=$(cd "$(dirname "$self")" && pwd)
+root=$(cd "$here/.." && pwd)
+
+case ${1-} in
+  --version)
+    version=dev
+    [ -f "$root/VERSION" ] && version=$(cat "$root/VERSION")
+    printf 'awamoride %s\n' "$version"
+    exec "$here/comide" --version
+    ;;
+esac
+
+# The golemide that ships with this distribution, unless the person named another one.
+if [ -z "${COMIDE_GOLEMIDE:-}" ] && [ -x "$root/libexec/golemide" ]; then
+  COMIDE_GOLEMIDE=$root/libexec/golemide
+  export COMIDE_GOLEMIDE
+fi
+exec "$here/comide" "$@"

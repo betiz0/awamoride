@@ -31,6 +31,16 @@ comide errand "make the build pass"   # 1 つのタスクを、誰も見てい�
 
 ## セットアップ
 
+Linux x86_64 なら、これだけで入ります（root 不要）:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/O6lvl4/awamoride/main/scripts/install.sh | sh
+```
+
+`VERSION=0.1.0` を付ければその版を、`--uninstall` を付けば外します。入る場所は
+`~/.awamoride/` で、`~/.comide` と `~/.config/comide` は触りません。以下は、ソースから
+組み立てる那些人の手順です。
+
 1. **Almide**：0.70.0 以降。
 2. **golemide 0.2.0 以降**を `PATH` に置く。comide の編集と `solve` は golemide を通ります。
    見つからないときや古いときは、起動時にそう表示します。
