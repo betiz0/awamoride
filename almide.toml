@@ -1,6 +1,8 @@
 [package]
 name = "comide"
 version = "0.9.12"
+# The least it builds with, and the one it is checked with (docs/versions.md).
+almide = "0.71.3"
 edition = "2026"
 
 [dependencies]
