@@ -1,3 +1,10 @@
+# Awamoride
+
+*泡盛で*
+
+O6lvl4 の [comide](https://github.com/O6lvl4/comide) を履歴ごと取り込んだ派生で、以後は別に開発します
+（[docs/upstream.md](docs/upstream.md)）。コマンド名と設定名はまだ `comide` のままで、以下は comide の README です。
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/comide-cover-dark.png">
@@ -462,4 +469,5 @@ docker run -d --name searxng --restart unless-stopped \
 
 ## ライセンス
 
-MIT または Apache-2.0 のどちらかを選べます。
+MIT（[LICENSE](LICENSE)）。元の comide は MIT または Apache-2.0 の選択制で、その表記は
+[LICENSE-MIT](LICENSE-MIT) と [LICENSE-APACHE](LICENSE-APACHE) に残しています。
