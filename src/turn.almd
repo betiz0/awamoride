@@ -133,8 +133,8 @@ effect fn step(opts: options.Options, setup: toolkit.Setup, s: options.Session, 
   let said_meanwhile = waiting.told(opts)!
   let t1 = if said_meanwhile == "" then t0 else { ...t0, messages: t0.messages + [convo.message("user", said_meanwhile)] }
   // Stopped to say something else at once: the request ends here.
-  let t = if waiting.stopping(opts)! then { ...t1, steps: opts.max_steps + 1, done: true } else t1
-  if t.steps >= opts.max_steps then {
+  let t = if waiting.stopping(opts)! then { ...t1, done: true } else t1
+  if t.done or (opts.max_steps > 0 and t.steps >= opts.max_steps) then {
     options.show(opts, "\n" + ui.note_line(u, "stopped after " + int.to_string(t.steps) + " steps without a final answer; say how to continue"))!
     ended(t)
   } else match waiting.call_model(opts, setup.scratch, t.messages, 0) {

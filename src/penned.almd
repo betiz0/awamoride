@@ -404,10 +404,24 @@ effect fn run_orders(opts: options.Options, setup: toolkit.Setup, sh0: shell.She
   Ran { sh: sh, allow: allow, seen: if list.is_empty(parts) then charge.NOTHING_NOTE else list.join(parts, "\n\n"), spent: spent, work: work, sigs: sigs }
 }
 
-effect fn answer(opts: options.Options, text: String) -> Unit = {
-  let said_text = if string.trim(text) == "" then "(done)" else string.trim(text)
-  if opts.live then println("\n" + convo.answer_lines(opts.ui, said_text, true)) else println(said_text)
+// An empty answer is "(done)" only where something was run. Where nothing was, there is
+// nothing to show as an answer, and the line at the end of the request says so (nothing_run).
+effect fn answer(opts: options.Options, text: String, acted: Bool) -> Unit = {
+  let said_text = if string.trim(text) == "" then (if acted then "(done)" else "") else string.trim(text)
+  if said_text == "" then ()
+  else if opts.live then println("\n" + convo.answer_lines(opts.ui, said_text, true)) else println(said_text)
 }
+
+// Said to a model whose reply could not be read, and which then says it has finished
+// without having run anything: it has taken its lost reply for work that was done.
+let NOTHING_RUN_NOTE = "Nothing has been run for this request: an earlier reply of yours could not be read, and none of its commands were run. If the request needs work, do it now. If it only needs an answer, give the whole answer again with \"task_complete\": true."
+
+// What the person is told at the end of a request in which nothing was run, or "" when
+// there is nothing to tell. `unread`: a reply could not be read. `blank`: no answer was shown.
+fn nothing_run(acted: Bool, unread: Bool, blank: Bool) -> String =
+  if acted or not (unread or blank) then ""
+  else "nothing was run in this request" + (if unread then ": a reply of the model could not be read" else ": the model gave no answer and no command")
+    + (if blank then ". Send the request again." else ".")
 
 effect fn turn(opts: options.Options, setup0: toolkit.Setup, s: options.Session, user: String) -> options.Session = {
   // Plan mode is the session's, and can be switched while it runs; --read-only is the run's.
@@ -431,6 +445,11 @@ effect fn turn(opts: options.Options, setup0: toolkit.Setup, s: options.Session,
     var last_in = s.last_in
     var unread = charge.none_unread()
     var asked = false
+    // Whether a reply of this request could not be read, and whether it ends with no answer.
+    var stumbled = false
+    var blank = false
+    // Whether what it was last asked was about a lost reply, not about finished work.
+    var asked_lost = false
     // What the model said when it first said it was done. Asked whether it is sure, it
     // answers that question ("Yes, the task is complete: ..."), in fewer words and without
     // the code it had just shown; twice a person asked to see code and got that instead.
@@ -469,7 +488,7 @@ effect fn turn(opts: options.Options, setup0: toolkit.Setup, s: options.Session,
       }
       // What the person said while the last step was worked goes in with its results.
       messages = with_told(messages, waiting.told(opts)!)
-      if steps >= opts.max_steps then {
+      if opts.max_steps > 0 and steps >= opts.max_steps then {
         options.show(opts, "\n" + ui.note_line(u, "stopped after " + int.to_string(steps) + " steps without a final answer; say how to continue"))!
         done = true
       } else match heard(opts, setup.scratch, s.steps + steps + 1, messages, 0) {
@@ -492,15 +511,19 @@ effect fn turn(opts: options.Options, setup0: toolkit.Setup, s: options.Session,
           turn.record_cost(s.cost + cost)!
           match said.read_reply(r.content, true, r.finish != "length") {
             err(reason) => {
-              options.show(opts, "\n" + ui.note_line(u, "the reply could not be read (" + reason + "); nothing was run"))!
               let (now, what) = charge.after_unread(unread, r.content, reason, r.finish == "length")
               unread = now
+              stumbled = true
               match what {
                 GiveUp(why) => {
-                  options.show(opts, "\n" + ui.result_line(u, why + "; say how to continue", true))!
+                  options.show(opts, "\n" + ui.result_line(u, why + " (" + reason + "); say how to continue", true))!
+                  blank = true
                   done = true
                 },
-                Again(note) => list.push(messages, exchange.message("user", note)),
+                Again(note) => {
+                  options.show(opts, "\n  " + ui.yellow(u, "the model's reply could not be read; asking again (" + reason + ")"))!
+                  list.push(messages, exchange.message("user", note))
+                },
               }
             },
             ok(w) => {
@@ -513,7 +536,8 @@ effect fn turn(opts: options.Options, setup0: toolkit.Setup, s: options.Session,
               // it is shown now, whole. (A review's findings were lost this way, behind
               // the "two things found" said after tidying up.)
               if asked and had_orders and string.trim(first_said) != "" then {
-                answer(opts, first_said)!
+                // What it claimed of a lost reply is not an answer: the work starts here.
+                if not asked_lost then answer(opts, first_said, true)! else ()
                 first_said = ""
               }
               let ran = run_orders(opts, setup, sh, allow, work, w.orders)!
@@ -525,7 +549,10 @@ effect fn turn(opts: options.Options, setup0: toolkit.Setup, s: options.Session,
               if had_orders then { acted = true; aim_asked = false }
               // Complete is asked about once, as in an errand, when work was done in this
               // request. An answer to a question is not asked about: it is the answer.
-              let next = if w.complete and not acted then said.Done else said.after(w, asked)
+              // Unless a reply of this request was lost: then "complete" with nothing run may
+              // mean the lost work, and it is asked about once, whether or not the flag is set.
+              let lost = stumbled and not acted and not asked
+              let next = if lost then said.AskSure else if w.complete and not acted then said.Done else said.after(w, asked)
               // The person stopped a command to say something else at once: the request
               // ends here, with what was run on record, and what they typed is the next one.
               if waiting.stopping(opts)! then {
@@ -536,7 +563,9 @@ effect fn turn(opts: options.Options, setup0: toolkit.Setup, s: options.Session,
                   if not had_orders and not w.complete then {
                     // Words with nothing to run and not said to be the end: taken as the answer,
                     // so a model that forgets the flag does not go round until the step limit.
-                    answer(opts, w.analysis)!
+                    let last_word = if asked and string.trim(w.analysis) == "" then first_said else w.analysis
+                    answer(opts, last_word, acted)!
+                    blank = string.trim(last_word) == ""
                     done = true
                   } else if watch.repeating(sigs) then {
                     if loop_warned then {
@@ -554,8 +583,9 @@ effect fn turn(opts: options.Options, setup0: toolkit.Setup, s: options.Session,
                   first_said = ""
                 },
                 AskSure => {
-                  list.push(messages, exchange.message("user", ran.seen + "\n\n" + charge.SURE_NOTE))
+                  list.push(messages, exchange.message("user", if lost then NOTHING_RUN_NOTE else ran.seen + "\n\n" + charge.SURE_NOTE))
                   asked = true
+                  asked_lost = lost
                   first_said = w.analysis
                 },
                 Done => {
@@ -602,7 +632,9 @@ effect fn turn(opts: options.Options, setup0: toolkit.Setup, s: options.Session,
                     }
                   }
                   if go_on == "" then {
-                    answer(opts, if asked and not had_orders and string.trim(first_said) != "" then first_said else w.analysis)!
+                    let last_word = if asked and not had_orders and string.trim(first_said) != "" and (not asked_lost or string.trim(w.analysis) == "") then first_said else w.analysis
+                    answer(opts, last_word, acted)!
+                    blank = string.trim(last_word) == ""
                     done = true
                   } else {
                     first_said = ""
@@ -620,10 +652,20 @@ effect fn turn(opts: options.Options, setup0: toolkit.Setup, s: options.Session,
     }
     shell.keep(sh)!
     let _ = fs.write_text(setup.scratch + "/transcript.json", json.stringify(value.array(messages)))
+    let nothing = nothing_run(acted, stumbled, blank)
+    if nothing != "" then options.show(opts, "\n" + (if blank then ui.result_line(u, nothing, true) else "  " + ui.yellow(u, nothing)))! else ()
     if steps > 0 then options.show(opts, "\n" + ui.footer(u, steps, tin, tcached, tout, convo.usd(cost), convo.usd(s.cost + cost)))!
     { ...s, messages: messages, cost: s.cost + cost, allow_shell: allow, steps: s.steps + steps, check: work.check,
       goal: if aim_met then "" else s.goal, last_in: last_in }
   }
+}
+
+test "a request in which nothing was run says so, and one that ran something does not" {
+  assert_eq(nothing_run(true, true, true), "")
+  assert_eq(nothing_run(false, false, false), "")
+  assert_eq(nothing_run(false, true, true), "nothing was run in this request: a reply of the model could not be read. Send the request again.")
+  assert_eq(nothing_run(false, true, false), "nothing was run in this request: a reply of the model could not be read.")
+  assert_eq(nothing_run(false, false, true), "nothing was run in this request: the model gave no answer and no command. Send the request again.")
 }
 
 test "the first request is the task, and what follows is said as it was" {

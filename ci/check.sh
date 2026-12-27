@@ -319,6 +319,29 @@ has "and that the commands after it were not run" "^the rest True$" "$tmp/conv.o
 printf 'again\n' | conv -p "no one here" > /dev/null 2>&1
 if [ -e "$tmp/conv/never.txt" ]; then bad "with nobody to ask and no --yes, no command runs"; else say "ok: with nobody to ask and no --yes, no command runs"; fi
 
+say "== a request in which nothing was run"
+# The first reply cannot be read. The next says "complete" and runs nothing: it is asked
+# about once, and then works ("lost-work"), or stays empty ("lost-empty").
+lost() { # lost NAME: the replies in, the request asked
+  rm -rf "$tmp/fake" "$tmp/$1"; mkdir -p "$tmp/fake" "$tmp/$1"
+  python3 - "$tmp/fake" "$1" <<'EOF'
+import json, sys
+def say(commands, done=False, analysis=""):
+    return json.dumps({"analysis": analysis, "plan": "p", "commands": commands, "task_complete": done})
+broken = '{"analysis": "a", "commands": [{"command": "ls }]}'
+rest = {"lost-work": [say([], True, "All done."), say([{"command": "echo hi > made.txt"}]), say([], True, "Made it."), say([], True, "Yes.")],
+        "lost-empty": [say([], True), say([], True)]}[sys.argv[2]]
+for i, r in enumerate([broken] + rest, 1):
+    json.dump({"content": r}, open(f"{sys.argv[1]}/reply-{i}.json", "w"))
+EOF
+  HOME="$tmp/home" LOCAL_BASE_URL=http://127.0.0.1:9/v1 LOCAL_API_KEY=none COMIDE_FAKE="$tmp/fake" ./comide -p "make the file" --yes --loop written --model local:stand-in --root "$tmp/$1" > "$tmp/$1.out" 2>&1
+}
+lost lost-work
+same "a model that says it is done, with its reply lost and nothing run, is sent back to work" "hi" "$(cat "$tmp/lost-work/made.txt" 2>/dev/null)"
+lost lost-empty
+has "a request that ends with nothing run says so" "nothing was run in this request" "$tmp/lost-empty.out"
+if grep -q "(done)" "$tmp/lost-empty.out"; then bad "and is not called done"; else say "ok: and is not called done"; fi
+
 say "== the conversation's tools, written as commands"
 # A tool beside a terminal command in one reply; a tool that is not one; then, in plan
 # mode, a terminal command and a tool that changes things, both held. A question is
