@@ -812,6 +812,12 @@ printf '%s\n' '/resume' "/resume $kept" '/exit' | talk > "$tmp/c3.txt"
 has "/resume lists the project's earlier conversations" "$kept .*change the files" "$tmp/c3.txt"
 has "/resume ID goes on with one" "going on with the conversation of .*change the files" "$tmp/c3.txt"
 
+say "== cells of Almide: run once, and kept from one to the next"
+if command -v "$almide" > /dev/null 2>&1; then
+  ci/cells-check.sh > "$tmp/cells.out" 2>&1 || fails=$((fails + 1))
+  cat "$tmp/cells.out"
+else say "skipped: no almide on PATH"; fi
+
 say "== without a task, nothing is started"
 ./comide errand > /dev/null 2>&1
 same "exit 2" "2" "$?"

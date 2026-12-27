@@ -1,0 +1,120 @@
+// The cell tool: a piece of Almide run once, with what earlier cells kept in reach.
+//
+// cellsource.almd says what is kept and writes the program. Here it is checked, run and
+// remembered. Nothing runs before the compiler has passed the whole cell. A cell that
+// fails while it runs keeps nothing: the values it leaves are written to a directory of
+// their own and are moved to the session's only once it has ended well.
+//
+// It runs as `almide run --target wasm`, which needs no rustc, from the project's root.
+// What a cell does to files, processes and the network is as free as in the terminal, so
+// it is asked about as a command is (tools.almd).
+
+import fs
+import json
+import process
+import self.cellsource
+import self.reference
+import self.toolkit
+
+let TIMEOUT_S = 300
+let CHECK_TIMEOUT_MS = 60000
+
+// The conversation's cells, in its scratch directory: the source kept, a file for each
+// kept value, and the program last written.
+effect fn state_of(dir: String) -> cellsource.CellState = match fs.read_text(dir + "/state.json") {
+  err(_) => cellsource.empty(),
+  ok(text) => match json.parse(text) {
+    err(_) => cellsource.empty(),
+    ok(v) => cellsource.CellState.decode(v) ?? cellsource.empty(),
+  },
+}
+
+effect fn remember(dir: String, s: cellsource.CellState) -> Result[Unit, String] = fs.write_text(dir + "/state.json", json.stringify(cellsource.CellState.encode(s)))
+
+type Checked = | Good(cellsource.Program, List[(String, String)]) | Bad(String)
+
+// The program the compiler passes, or what it said. A type that cannot be written down
+// and a last expression that has no text are no fault of the cell's: it is written again
+// without keeping the one or showing the other.
+effect fn checked(dir: String, before: cellsource.CellState, code: String, show: Bool, not_kept: List[(String, String)]) -> Checked = {
+  let file = dir + "/cell.almd"
+  let p = cellsource.program(before, code, show, list.map(not_kept, (n) => n.0), dir + "/values", dir + "/pending")
+  match fs.write_text(file, cellsource.source(p)) {
+    err(e) => Bad("the cell could not be written: " + e),
+    ok(_) => match process.output(process.ProcessCommand { cmd: "almide", args: ["check", file, "--json"], timeout_ms: CHECK_TIMEOUT_MS }) {
+      err(e) => Bad("almide could not be asked: " + e),
+      ok(st) => match json.parse(string.trim(st.stdout)) {
+        err(_) => Bad("almide check did not answer: " + string.take(string.trim(st.stdout + "\n" + st.stderr), 1000)),
+        ok(report) => {
+          let es = cellsource.errors(report)
+          let refused = cellsource.unkeepable(p, es)
+          if list.is_empty(es) and st.code == 0 then Good(p, not_kept)
+          else if not list.is_empty(refused) then checked(dir, before, code, show, not_kept + refused)!
+          else if show and cellsource.unshowable(p, es) then checked(dir, before, code, false, not_kept)!
+          else Bad(if list.is_empty(es) then string.take(string.trim(st.stdout + "\n" + st.stderr), 1000) else list.join(list.map(es, (e) => cellsource.told(p, e)), "\n"))
+        },
+      },
+    },
+  }
+}
+
+// The values a cell left, moved to where later cells read them; the names whose file is
+// not there (the cell ended itself before its last line).
+effect fn taken(dir: String, p: cellsource.Program) -> List[String] = {
+  var missing: List[String] = []
+  for k in p.kept {
+    match fs.rename(dir + "/pending/" + k.name + ".json", dir + "/values/" + k.name + ".json") {
+      ok(_) => (),
+      err(_) => list.push(missing, k.name),
+    }
+  }
+  missing
+}
+
+fn summary(p: cellsource.Program, not_kept: List[(String, String)]) -> String = {
+  let kept = if list.is_empty(p.kept) then [] else ["[kept: " + list.join(list.map(p.kept, (k) => k.name + ": " + cellsource.one_line(k.of)), ", ") + "]"]
+  let own = if list.is_empty(p.loose) then [] else ["[gone with this cell, having no type written: " + list.join(p.loose, ", ") + "]"]
+  let refused = list.map(not_kept, (n) => "[not kept: " + n.0 + ", which has " + n.1 + "]")
+  list.join(kept + own + refused, "\n")
+}
+
+effect fn run(s: toolkit.Setup, a: Value) -> toolkit.ToolResult = {
+  let dir = s.scratch + "/cells"
+  let code = toolkit.str_arg(a, "code")
+  if s.door_url != "" then toolkit.failed("Cells are not run in a confined session: they would run outside the confinement. Use the terminal.", "not run: confined")
+  else if not list.contains(reference.installed()!, "almide") then toolkit.failed("almide is not installed on this machine", "not installed")
+  else {
+    if (value.get_bool(a, "reset") ?? false) then { let _ = fs.remove_all(dir) } else ()
+    let _ = fs.remove_all(dir + "/pending")
+    let _ = fs.mkdir_p(dir + "/pending")
+    let _ = fs.mkdir_p(dir + "/values")
+    let before = state_of(dir)!
+    if string.trim(code) == "" then toolkit.said(holding(before), "nothing to run")
+    else match checked(dir, before, code, true, [])! {
+      Bad(why) => toolkit.failed("Not run: the compiler refused the cell, and nothing of it was done or kept.\n" + toolkit.capped(s, why)!, "refused · " + toolkit.first_line_of(why, 80)),
+      Good(p, not_kept) => ran(s, dir, before, p, not_kept, toolkit.int_arg(a, "timeout_s", TIMEOUT_S))!,
+    }
+  }
+}
+
+effect fn ran(s: toolkit.Setup, dir: String, before: cellsource.CellState, p: cellsource.Program, not_kept: List[(String, String)], timeout_s: Int) -> toolkit.ToolResult = {
+  let line = "cd " + toolkit.shell_quote(s.root) + " && exec almide run " + toolkit.shell_quote(dir + "/cell.almd") + " --target wasm"
+  let (exit, out) = toolkit.run_in(s, "shell", "bash", ["-c", line], timeout_s)!
+  if exit != 0 then toolkit.failed(toolkit.capped(s, out)! + "\n[the cell did not end well (" + (if exit == -1 then "it did not finish" else "exit " + int.to_string(exit)) + "): nothing of it is kept, but what it did before that is done]", "failed · " + toolkit.count_lines(out))
+  else {
+    let missing = taken(dir, p)!
+    let whole = { ...p, kept: list.filter(p.kept, (k) => not list.contains(missing, k.name)) }
+    match remember(dir, cellsource.after(before, whole)) {
+      err(e) => toolkit.failed(toolkit.capped(s, out)! + "\n[the cell ran, but what it kept could not be written down: " + e + "]", "ran, not kept"),
+      ok(_) => {
+        let note = summary(whole, not_kept) + (if list.is_empty(missing) then "" else "\n[not kept, the cell ended before its last line: " + list.join(missing, ", ") + "]")
+        toolkit.said(string.trim(toolkit.capped(s, out)! + "\n" + note), toolkit.count_lines(out) + (if list.is_empty(whole.kept) then "" else " · kept " + list.join(list.map(whole.kept, (k) => k.name), ", ")))
+      },
+    }
+  }
+}
+
+// What the cells so far have left, for a call with no code.
+fn holding(s: cellsource.CellState) -> String =
+  if list.is_empty(s.kept) and list.is_empty(s.decls) then "No cell has kept anything yet."
+  else list.join(list.map(s.kept, (k) => (if k.mutable then "var " else "let ") + k.name + ": " + cellsource.one_line(k.of)) + list.map(s.decls, (d) => d.name), "\n")

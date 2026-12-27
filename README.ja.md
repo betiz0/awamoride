@@ -80,6 +80,7 @@ comide errand "make the build pass"   # 1 つのタスクを、誰も見てい�
 | `web_search`, `web_fetch` | SearXNG と Almide の `http`。リダイレクトのたびに行き先を確かめる |
 | `look` | 画像を読めるモデル（`COMIDE_IMAGE_MODEL`、既定 `cf:gemma-4-26b`）：画像と質問を見せ、答えを文章で受け取る |
 | `reference` | その言語のツールチェーン：文法を検査済みのプログラム 1 本で、標準ライブラリのモジュールの関数一覧（Almide） |
+| `cell` | Almide のコンパイラ。Almide の断片を1回だけ実行し、`import`・`type`・`fn` と、型を書いた `let` / `var` を次のセルに残す（[docs/cells.md](docs/cells.md)） |
 
 会話のモデルは画像を読めないことがあります（既定の `cf:glm-5.3` は画像を断ります）。そこで
 画像は会話に入れません。`look` が画像を読めるモデルに見せ、その答えを文章で受け取ります。

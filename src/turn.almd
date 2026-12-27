@@ -274,9 +274,23 @@ effect fn ticked(stop: String) -> Unit =
     while not fs.exists(stop + ".gone") and datetime.now_ms() - t0 < 1500 { env.sleep_ms(20) }
   }
 
+// The lines of a command after its first, as the person sees them under the call line.
+let COMMAND_LINES = 14
+
+fn command_rest(u: ui.Ui, command: String) -> String = {
+  let rest = list.drop(string.split(string.trim(command), "\n"), 1)
+  let first = list.take(rest, COMMAND_LINES)
+  let more = list.len(rest) - list.len(first)
+  let lines = list.map(first, (l) => "    " + string.take(l, int.max(20, u.width - 6)))
+  list.join(if more > 0 then lines + ["    " + ui.dim(u, "… " + int.to_string(more) + " more lines")] else lines, "\n")
+}
+
 effect fn run_call(opts: options.Options, setup: toolkit.Setup, c: model.ToolCall, ran: Ran) -> Ran = {
   let u = opts.ui
   options.show(opts, "\n" + ui.call_line(u, c.name, tools.call_label(c.name, c.arguments)))!
+  // A cell is asked about like a command, so the person sees more of it than its first line.
+  let rest = if c.name == "cell" then command_rest(u, tools.command_of(c.name, c.arguments) ?? "") else ""
+  if rest != "" then options.show(opts, rest)! else ()
   // The settings speak first (rules.almd); a call they say nothing of is asked about as
   // it always was. `refused` is what the model is told when the settings stopped the call.
   let (rule_tool, about) = tools.subject_of(c.name, c.arguments, setup.root)

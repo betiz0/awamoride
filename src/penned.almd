@@ -229,17 +229,6 @@ fn command_failed(text: String) -> Bool = {
   string.starts_with(last, "[exit code ") and last != "[exit code 0]"
 }
 
-// The lines of a command after its first, as the person sees them under the call line.
-let COMMAND_LINES = 14
-
-fn command_rest(u: ui.Ui, command: String) -> String = {
-  let rest = list.drop(string.split(string.trim(command), "\n"), 1)
-  let first = list.take(rest, COMMAND_LINES)
-  let more = list.len(rest) - list.len(first)
-  let lines = list.map(first, (l) => "    " + string.take(l, int.max(20, u.width - 6)))
-  list.join(if more > 0 then lines + ["    " + ui.dim(u, "… " + int.to_string(more) + " more lines")] else lines, "\n")
-}
-
 // What a command printed, as the person sees it: its first lines, and how many more there
 // were. The last line (the exit code, or that it is still running) is the result line's.
 // Without this the person saw `[exit code 0]` and nothing of what they had asked to see.
@@ -379,7 +368,7 @@ effect fn run_orders(opts: options.Options, setup: toolkit.Setup, sh0: shell.She
       // The rest of a command of several lines (a file written through a here-document):
       // with the first line alone, a person approved, and then asked to see, code that
       // had never been on the screen.
-      let rest = command_rest(opts.ui, command)
+      let rest = turn.command_rest(opts.ui, command)
       if rest != "" then options.show(opts, rest)! else ()
       let before = shell.text_of(sh.dir + "/cwd")!
       let (p, refused) = if command == "" then (asking.Permission { run: true, allow_from_now: allow, said: "" }, "") else permitted(opts, setup, allow, o.command)!

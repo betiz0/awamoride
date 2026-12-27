@@ -1,0 +1,337 @@
+// A cell of Almide as a whole program: what the cell tool gives to the compiler.
+//
+// The compiler's own REPL runs every earlier `let` again for each line, so a commit or a
+// request bound to a name happens again whenever the name is looked at. Here a cell runs
+// once, in a process of its own, and what it leaves for the next one is written down:
+//
+//   import, type, fn     kept as source, and put before every later cell
+//   let x: T = ...       kept as a value: written as JSON when the cell ends, and read
+//                        back, typed, by a later cell that names it (var the same)
+//   let x = ...          the cell's own
+//
+// Only a statement that starts at the left edge counts; one inside a block is the
+// block's. This module is text in, text out; cell.almd runs what it writes.
+
+// Named for the cell: the Codec derive takes two types of one name in one program, in
+// whatever modules, for the same type.
+type CellDecl: Codec = { name: String, text: String }
+type CellValue: Codec = { name: String, of: String, mutable: Bool }
+type CellState: Codec = { imports: List[String], decls: List[CellDecl], kept: List[CellValue] }
+
+fn empty() -> CellState = CellState { imports: [], decls: [], kept: [] }
+
+// A statement or a declaration, with the cell's line it starts on (from 1).
+type Item = { line: Int, lines: List[String] }
+
+// Where a line of the program came from: a line of the cell, an earlier declaration, or
+// comide's own lines for a kept value ("" for the rest of what comide wrote).
+type Origin = | Cell(Int) | Earlier(String) | Keeping(String) | Showing | Own
+
+type Program = { lines: List[(String, Origin)], imports: List[String], decls: List[CellDecl], kept: List[CellValue], loose: List[String] }
+
+// ---- taking a cell apart -------------------------------------------------------------
+
+let SEPARATORS = " \t\r\n.,:;()[]{}<>+-*/=!?|&%\"'$@#~^\\`"
+
+fn words(s: String) -> List[String] = {
+  var out: List[String] = []
+  var word = ""
+  for c in string.to_list(s + " ") {
+    if string.contains(SEPARATORS, c) then {
+      if word != "" then list.push(out, word) else ()
+      word = ""
+    } else { word = word + c }
+  }
+  out
+}
+
+// How a line leaves the brackets, and whether it leaves a text open that goes over lines.
+type Open = { depth: Int, block: Bool }
+
+fn after_line(before: Open, line: String) -> Open = {
+  let cs = string.to_list(line)
+  let n = list.len(cs)
+  let at = (i: Int) => list.get(cs, i) ?? ""
+  var depth = before.depth
+  var block = before.block
+  var quoted = false
+  var i = 0
+  while i < n {
+    let c = at(i)
+    let triple = c == "\"" and at(i + 1) == "\"" and at(i + 2) == "\""
+    if block then {
+      if triple then { block = false; i = i + 3 } else { i = i + 1 }
+    } else if quoted then {
+      if c == "\\" then { i = i + 2 } else { quoted = c != "\""; i = i + 1 }
+    } else if triple then { block = true; i = i + 3 }
+    else if c == "\"" then { quoted = true; i = i + 1 }
+    else if c == "/" and at(i + 1) == "/" then { i = n }
+    else {
+      depth = if string.contains("([{", c) then depth + 1 else if string.contains(")]}", c) then depth - 1 else depth
+      i = i + 1
+    }
+  }
+  Open { depth: depth, block: block }
+}
+
+let GOES_ON = ["|", ".", ")", "]", "}", "+", "*", "=", "&", "?", ",", ">", "<", "else", "then ", "and ", "or "]
+let LEAVES_OPEN = ["=", "+", "*", ",", "=>", "->", "|>", "??", " then", " else", " and", " or", "(", "[", "{"]
+
+fn continues(line: String, before: String) -> Bool =
+  string.starts_with(line, " ") or string.starts_with(line, "\t") or string.trim(line) == ""
+    or list.any(GOES_ON, (p) => string.starts_with(line, p))
+    or list.any(LEAVES_OPEN, (p) => string.ends_with(string.trim_end(before), p))
+    or (string.starts_with(before, "@") and not string.contains(before, "fn "))
+
+fn indent_of(line: String) -> Int = string.len(line) - string.len(string.trim_start(line))
+
+// A cell written with every line indented is the same cell at the left edge.
+fn at_left(code: String) -> List[String] = {
+  let lines = string.split(string.replace(code, "\r\n", "\n"), "\n")
+  let least = list.min(list.map(list.filter(lines, (l) => string.trim(l) != ""), indent_of)) ?? 0
+  list.map(lines, (l) => string.drop(l, int.min(least, indent_of(l))))
+}
+
+fn items(code: String) -> List[Item] = {
+  var out: List[Item] = []
+  var open = Open { depth: 0, block: false }
+  var current: List[String] = []
+  var start = 1
+  var before = ""
+  for (i, line) in list.enumerate(at_left(code)) {
+    let inside = open.depth > 0 or open.block
+    if not list.is_empty(current) and (inside or continues(line, before)) then { current = current + [line] }
+    else {
+      if not list.is_empty(current) then list.push(out, Item { line: start, lines: current }) else ()
+      current = if string.trim(line) == "" then [] else [line]
+      start = i + 1
+    }
+    open = after_line(open, line)
+    if string.trim(line) != "" then { before = line }
+  }
+  if not list.is_empty(current) then list.push(out, Item { line: start, lines: current }) else ()
+  out
+}
+
+let DECLARES = ["local fn ", "local effect fn ", "local type ", "fn ", "effect fn ", "type ", "mod type ", "mod fn ", "protocol "]
+
+// The line that says what an item is: an attribute stands over it.
+fn head(it: Item) -> String = list.find(it.lines, (l) => not string.starts_with(l, "@")) ?? ""
+
+fn is_import(it: Item) -> Bool = string.starts_with(head(it), "import ")
+fn is_decl(it: Item) -> Bool = list.any(DECLARES, (p) => string.starts_with(head(it), p))
+fn is_comment(it: Item) -> Bool = string.starts_with(head(it), "//")
+
+// `fn area`, `type Point`, `fn Point.encode`: a declaration takes the place of the
+// earlier one of the same kind and name.
+fn decl_name(it: Item) -> String = {
+  let h = head(it)
+  let prefix = list.find(DECLARES, (p) => string.starts_with(h, p)) ?? ""
+  let kind = if string.contains(prefix, "fn") then "fn " else "type "
+  kind + string.take_while(string.trim(string.drop(h, string.len(prefix))), (c) => c == "." or not string.contains(SEPARATORS, c))
+}
+
+// `let NAME: TYPE = ...` as (name, type, whether it is a var); the type is "" when none is
+// written.
+fn binding(it: Item) -> (String, String, Bool)? = {
+  let h = list.join(it.lines, "\n")
+  let mutable = string.starts_with(h, "var ")
+  if not mutable and not string.starts_with(h, "let ") then none
+  else match string.split_once(string.drop(h, 4), "=") {
+    none => none,
+    some((left, _)) => match string.split_once(left, ":") {
+      some((name, of)) => some((string.trim(name), string.trim(of), mutable)),
+      none => some((string.trim(left), "", mutable)),
+    },
+  }
+}
+
+fn assigns(h: String) -> Bool = {
+  let name = string.take_while(h, (c) => c == "." or not string.contains(SEPARATORS, c))
+  let rest = string.trim_start(string.drop(h, string.len(name)))
+  name != "" and string.starts_with(rest, "=") and not string.starts_with(rest, "==") and not string.starts_with(rest, "=>")
+}
+
+fn is_value(it: Item) -> Bool = {
+  let h = head(it)
+  not list.any(["let ", "var ", "for ", "while "], (p) => string.starts_with(h, p)) and not assigns(h)
+}
+
+// ---- putting a program together ------------------------------------------------------
+
+fn replaced(earlier: List[CellDecl], now: List[CellDecl]) -> List[CellDecl] =
+  list.filter(earlier, (d) => not list.any(now, (n) => n.name == d.name)) + now
+
+// The name an import is used by: `import a.b` is b, `import a as c` is c.
+fn import_name(line: String) -> String = list.last(words(match string.split_once(line, "//") { some((l, _)) => l, none => line })) ?? ""
+
+fn keeper(name: String) -> String = "Keep_" + name + "__"
+
+// `show`: the last expression is printed. `not_kept`: names whose type cannot be written
+// down (the compiler said so of an earlier try). `values` and `pending` are the
+// directories the kept values are read from and written to.
+fn program(before: CellState, code: String, show: Bool, not_kept: List[String], values: String, pending: String) -> Program = {
+  let all = items(code)
+  let own_decls = list.filter(all, is_decl)
+  let body = list.filter(all, (it) => not is_decl(it) and not is_import(it))
+  let now = list.map(own_decls, (it) => CellDecl { name: decl_name(it), text: list.join(it.lines, "\n") })
+  let old = list.filter(before.decls, (d) => not list.any(now, (n) => n.name == d.name))
+  let decls = replaced(before.decls, now)
+  let bound = list.filter_map(body, binding)
+  let named = words(list.join(list.map(body, (it) => list.join(it.lines, "\n")), "\n"))
+  let back = list.filter(before.kept, (k) => list.contains(named, k.name))
+  // The last binding of a name says what it is. One without a type is the cell's own, and
+  // the value kept under that name before is left as it was.
+  let new_kept = list.filter_map(list.enumerate(bound), (row) => {
+    let (i, b) = row
+    if b.1 == "" or string.starts_with(b.0, "_") or list.any(list.drop(bound, i + 1), (later) => later.0 == b.0) then none
+    else some(CellValue { name: b.0, of: b.1, mutable: b.2 })
+  })
+  let saved = list.filter(list.filter(back, (k) => k.mutable and not list.any(bound, (b) => b.0 == k.name)) + new_kept, (k) => not list.contains(not_kept, k.name))
+  let keeps = saved + list.filter(back, (k) => not list.any(saved, (s) => s.name == k.name))
+  let text = list.join(list.map(decls, (d) => d.text), "\n")
+  let used = words(text) + named
+  let imports = list.unique(before.imports + list.map(list.filter(all, is_import), (it) => string.trim(head(it))))
+  let wanted = list.filter(imports, (l) => list.contains(used, import_name(l)))
+  // A module imported twice, even by two names, is a warning on every run.
+  let fs_ = if list.contains(wanted, "import fs") then "fs" else "fs__"
+  let json_ = if list.contains(wanted, "import json") then "json" else "json__"
+  let needs = not list.is_empty(keeps)
+  var out: List[(String, Origin)] = list.map(wanted, (l) => (l, import_origin(all, l)))
+  if needs and fs_ == "fs__" then list.push(out, ("import fs as fs__", Own)) else ()
+  if needs and json_ == "json__" then list.push(out, ("import json as json__", Own)) else ()
+  for d in old { for l in string.split(d.text, "\n") { list.push(out, (l, Earlier(d.name))) } }
+  for it in own_decls { out = out + numbered(it) }
+  for k in keeps {
+    // Read back as it was kept, written as it is now: the type may have changed.
+    for b in back { if b.name == k.name then list.push(out, ("type Kept_" + k.name + "__: Codec = { v: " + one_line(b.of) + " }", Keeping(k.name))) else () }
+    if list.any(saved, (s) => s.name == k.name) then list.push(out, ("type " + keeper(k.name) + ": Codec = { v: " + one_line(k.of) + " }", Keeping(k.name))) else ()
+  }
+  list.push(out, ("effect fn main() -> Unit = {", Own))
+  for k in back {
+    let t = "Kept_" + k.name + "__"
+    list.push(out, ((if k.mutable then "var " else "let ") + k.name + ": " + one_line(k.of) + " = " + t + ".decode(" + json_ + ".parse(" + fs_ + ".read_text("
+      + quoted(values + "/" + k.name + ".json") + ")!)!)!.v", Keeping(k.name)))
+  }
+  let last = list.last(list.filter(body, (it) => not is_comment(it)))
+  for it in body {
+    let shown = show and is_value(it) and (match last { some(l) => l.line == it.line, none => false })
+    if shown then list.push(out, ("let shown__ =", Showing)) else ()
+    out = out + numbered(it)
+    if shown then list.push(out, ("println(\"$" + "{shown__}\")", Showing)) else ()
+  }
+  for k in saved {
+    list.push(out, (fs_ + ".write_text(" + quoted(pending + "/" + k.name + ".json") + ", " + json_ + ".stringify(" + keeper(k.name) + ".encode("
+      + keeper(k.name) + " { v: " + k.name + " })))!", Keeping(k.name)))
+  }
+  list.push(out, ("}", Own))
+  Program { lines: out, imports: imports, decls: decls, kept: saved,
+    loose: list.unique(list.filter(list.map(list.filter(bound, (b) => b.1 == ""), (b) => b.0), (n) => not string.starts_with(n, "_"))) }
+}
+
+fn import_origin(all: List[Item], line: String) -> Origin = match list.find(all, (it) => is_import(it) and string.trim(head(it)) == line) {
+  some(it) => Cell(it.line),
+  none => Earlier(line),
+}
+
+fn numbered(it: Item) -> List[(String, Origin)] = list.map(list.enumerate(it.lines), (row) => (row.1, Cell(it.line + row.0)))
+
+fn one_line(s: String) -> String = list.join(list.map(string.split(s, "\n"), string.trim), " ")
+
+fn quoted(s: String) -> String = "\"" + string.replace(string.replace(string.replace(s, "\\", "\\\\"), "\"", "\\\""), "$", "\\$") + "\""
+
+fn source(p: Program) -> String = list.join(list.map(p.lines, (l) => l.0), "\n") + "\n"
+
+// The state after a cell that ran to its end.
+fn after(before: CellState, p: Program) -> CellState = CellState {
+  imports: p.imports, decls: p.decls,
+  kept: list.filter(before.kept, (k) => not list.any(p.kept, (n) => n.name == k.name)) + p.kept,
+}
+
+// ---- what the compiler said ----------------------------------------------------------
+
+type Said = { code: String, line: Int, col: Int, message: String, hint: String }
+
+fn errors(report: Value) -> List[Said] =
+  list.map(list.filter(value.get_array(report, "diagnostics") ?? [], (d) => (value.get_string(d, "level") ?? "") == "error"), (d) => Said {
+    code: value.get_string(d, "code") ?? "", line: value.get_int(d, "line") ?? 0, col: value.get_int(d, "col") ?? 0,
+    message: value.get_string(d, "message") ?? "", hint: value.get_string(d, "hint") ?? "" })
+
+fn origin_of(p: Program, line: Int) -> Origin = match list.get(p.lines, line - 1) { some(l) => l.1, none => Own }
+
+// The last expression has no text to show (a Unit, a function): the cell is right, and is
+// tried again without showing it.
+fn unshowable(p: Program, es: List[Said]) -> Bool =
+  list.any(es, (e) => e.code == "E089" and (match origin_of(p, e.line) { Showing => true, _ => false }))
+
+// The names whose type the Codec derive refused, with why. It gives no line, only the
+// name of the type comide wrote for them.
+fn unkeepable(p: Program, es: List[Said]) -> List[(String, String)] =
+  list.filter_map(p.kept, (k) => match list.find(es, (e) => e.code == "E023" and string.contains(e.message, "'" + keeper(k.name) + "'")) {
+    some(e) => some((k.name, reason(e))),
+    none => none,
+  })
+
+fn reason(e: Said) -> String = {
+  let what = match string.split_once(e.message, " has ") { some((_, w)) => w, none => e.message }
+  // The derive's own advice for a Map is a list of tuples, which it refuses as well.
+  what + ". " + (if string.starts_with(e.hint, "Add ") then e.hint else "Keep it as a List of a type declared `: Codec`.")
+}
+
+fn told(p: Program, e: Said) -> String = {
+  let text = match list.get(p.lines, e.line - 1) { some(l) => l.0, none => "" }
+  let place = match origin_of(p, e.line) {
+    Cell(n) => "line " + int.to_string(n) + ":" + int.to_string(e.col),
+    Earlier(name) => "in the earlier `" + name + "`",
+    Keeping(name) => "in keeping `" + name + "`",
+    Showing => "in showing the last expression",
+    Own => "in the cell",
+  }
+  let shown = match origin_of(p, e.line) { Cell(_) => "\n    " + text, Earlier(_) => "\n    " + text, _ => "" }
+  place + " error" + (if e.code == "" then "" else "[" + e.code + "]") + ": " + e.message + shown + (if e.hint == "" then "" else "\n    hint: " + e.hint)
+}
+
+// ---- tests ---------------------------------------------------------------------------
+
+fn text_of(p: Program) -> String = source(p)
+
+test "a cell comes apart at the left edge" {
+  let code = "import fs\ntype P =\n  | A\n  | B\n\nfn f(x: Int) -> Int = {\n  x + 1\n}\nlet n: Int = f(1)\nlist.map([1, 2],\n  (x) => x)\n  |> list.len"
+  assert_eq(list.map(items(code), (it) => (it.line, list.len(it.lines))), [(1, 1), (2, 4), (6, 3), (9, 1), (10, 3)])
+  assert_eq(list.map(items("  let a = 1\n  a"), (it) => it.lines), [["let a = 1"], ["a"]])
+  assert_eq(list.len(items("let s = \"\"\"\nfn not_this() -> Int = 1\n\"\"\"\ns")), 2)
+  assert_eq(list.len(items("println(\"(\")\nprintln(\"}\")")), 2)
+}
+
+test "a typed let is kept and an untyped one is not" {
+  let p = program(empty(), "let a: List[Int] = [1]\nlet b = 2\nvar c: Int = 3", true, [], "/v", "/p")
+  assert_eq(list.map(p.kept, (k) => (k.name, k.of, k.mutable)), [("a", "List[Int]", false), ("c", "Int", true)])
+  assert_eq(p.loose, ["b"])
+  assert(string.contains(text_of(p), "\"/p/a.json\""))
+  let q = program(empty(), "let a: List[Int] = [1]", true, ["a"], "/v", "/p")
+  assert(list.is_empty(q.kept))
+}
+
+test "only what a cell names is read back, and a var is written again" {
+  let s = CellState { imports: ["import fs", "import process"], decls: [], kept: [CellValue { name: "a", of: "Int", mutable: false }, CellValue { name: "v", of: "Int", mutable: true }] }
+  let one = text_of(program(s, "a + 1", true, [], "/v", "/p"))
+  assert(string.contains(one, "\"/v/a.json\"") and not string.contains(one, "/v.json") and not string.contains(one, "/p/"))
+  assert(not string.contains(one, "process"))
+  let two = text_of(program(s, "v = v + 1", true, [], "/v", "/p"))
+  assert(string.contains(two, "var v: Int") and string.contains(two, "\"/p/v.json\"") and not string.contains(two, "shown__"))
+}
+
+test "a declaration takes the place of the one of its name" {
+  let s = after(empty(), program(empty(), "fn f() -> Int = 1\ntype f2 = { x: Int }", true, [], "/v", "/p"))
+  let t = after(s, program(s, "fn f() -> Int = 2", true, [], "/v", "/p"))
+  assert_eq(list.map(t.decls, (d) => d.name), ["type f2", "fn f"])
+  assert_eq(list.last(list.map(t.decls, (d) => d.text)), some("fn f() -> Int = 2"))
+}
+
+test "an error is told by the cell's own line" {
+  let s = CellState { imports: [], decls: [CellDecl { name: "fn g", text: "fn g() -> Int = 1" }], kept: [] }
+  let p = program(s, "let a = 1\n\nlet b = zz", true, [], "/v", "/p")
+  let at = (list.find_index(p.lines, (l) => l.0 == "let b = zz") ?? 0) + 1
+  assert(string.starts_with(told(p, Said { code: "E003", line: at, col: 9, message: "undefined variable 'zz'", hint: "" }), "line 3:9 error[E003]"))
+  assert(string.starts_with(told(p, Said { code: "E001", line: 1, col: 1, message: "m", hint: "" }), "in the earlier `fn g`"))
+}

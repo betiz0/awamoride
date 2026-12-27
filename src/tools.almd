@@ -5,6 +5,7 @@
 //   edit, write                   golemide edit the replacement ladder and the syntax gate
 //   solve                         golemide solve --json   edit, verify, retry until it passes
 //   shell                         ctxgate exec  long runner output summarised, exit kept
+//   cell                          almide run    a piece of Almide, with values kept between calls
 //
 // None of them is reimplemented here. What this module adds is the schema the model
 // sees and the dispatch; what every tool shares is toolkit.almd, golemide's part
@@ -12,6 +13,7 @@
 
 import json
 import self.toolkit
+import self.cell
 import self.solving
 import self.web
 import self.reference
@@ -59,6 +61,9 @@ fn definitions() -> List[Value] = [
     [prop("path", "string", "file to write"), prop("content", "string", "the complete file content")], ["path", "content"]),
   tool("shell", "Run a shell command in the project root: tests, builds, git. Returns the exit status and output. Long output is shortened for you, so do not pipe it through head or tail. The user may decline to run it.",
     [prop("command", "string", "the command line"), prop("timeout_s", "integer", "seconds before it is stopped (default 300)")], ["command"]),
+  tool("cell", "Run a piece of Almide once, from the project root, and keep what it defines for later cells. Write statements as they are, with no main: the calls that need `effect fn` and `!` are allowed. import, type and fn are kept. `let x: List[Int] = ...` and `var n: Int = 0` at the left edge are kept as values, because their type is written; `let x = ...` is gone when the cell ends. A type you make must be declared `type P: Codec = { ... }` for its values to be kept; Map, Set, tuples and functions are not kept. An fn does not see kept values: pass them in. The last expression is printed. The compiler checks the whole cell first, and if it refuses, nothing has run. Good for working through data in steps, and for calling programs (process.exec) and using what they answer. The user may decline to run it. If you do not know Almide well, call reference first.",
+    [prop("code", "string", "the cell; leave out to list what is kept"), prop("timeout_s", "integer", "seconds before it is stopped (default 300)"),
+     prop("reset", "boolean", "true forgets everything kept before this cell")], []),
   tool("reference", "A language's syntax and standard library, from its own toolchain, for a language you do not know well (Almide). With the language alone: the syntax as one checked program, and how to check and run a file. With a module: that module's functions with their signatures. Call it before writing the language; it is not a search of the project.",
     [prop("language", "string", "the language: almide"), prop("module", "string", "a standard library module, such as string, list, int, map, fs, json; leave out for the syntax")], ["language"]),
   tool("solve", "The default way to change code whenever a command can check the change (tests, a build). Hands the change to golemide, which reads the code, edits it, runs verify, and retries with the failure until verify exits 0. Call it before writing the implementation yourself. Returns the status, the files changed and the end of the last verify output.",
@@ -207,6 +212,7 @@ effect fn changed(s: toolkit.Setup, name: String, a: Value) -> toolkit.ToolResul
   if name == "edit" then { checkpoints.before_write(s.keep_dir, s.root, toolkit.str_arg(a, "path"))!; solving.edit(s, a)! }
   else if name == "write" then { checkpoints.before_write(s.keep_dir, s.root, toolkit.str_arg(a, "path"))!; solving.write(s, a)! }
   else if name == "shell" then { checkpoints.before_command(s.keep_dir, s.root, toolkit.str_arg(a, "command"))!; shell(s, a)! }
+  else if name == "cell" then { checkpoints.before_command(s.keep_dir, s.root, toolkit.str_arg(a, "code"))!; cell.run(s, a)! }
   else if name == "solve" then solving.solve(s, a)!
   else if name == "reference" then reference.look(a)!
   else if name == "web_search" then web.web_search(s, a)!
@@ -250,6 +256,7 @@ fn label_of(name: String, a: Value) -> String = {
   let path = if arg("path") == "" then "." else arg("path")
   if name == "read" then path + narrowed(a)
   else if name == "search" then "/" + arg("pattern") + "/" + (if arg("path") == "" then "" else " in " + arg("path"))
+  else if name == "cell" then toolkit.first_line_of(arg("code"), 100)
   else if name == "solve" then arg("task") + " · verify: " + arg("verify")
   else if name == "mcp_call" or name == "mcp_describe" then arg("server") + "/" + arg("tool")
   else if name == "mcp_tools" then arg("server")
@@ -273,6 +280,8 @@ fn narrowed(a: Value) -> String = {
 fn command_of(name: String, arguments: String) -> String? =
   match json.parse(arguments) {
     ok(a) => if name == "shell" then some(toolkit.str_arg(a, "command"))
+      // A cell can start any program and write any file.
+      else if name == "cell" and string.trim(toolkit.str_arg(a, "code")) != "" then some(toolkit.str_arg(a, "code"))
       else if name == "solve" then some(toolkit.str_arg(a, "verify"))
       // A call into another program can do whatever that program does.
       else if name == "mcp_call" then some(toolkit.str_arg(a, "server") + "/" + toolkit.str_arg(a, "tool"))
@@ -282,7 +291,7 @@ fn command_of(name: String, arguments: String) -> String? =
 
 // The tools that change the project, run a command, or write something down: the ones a
 // session that only looks does not run.
-fn changes(name: String) -> Bool = list.contains(["edit", "write", "shell", "solve", "remember", "mcp_call"], name)
+fn changes(name: String) -> Bool = list.contains(["edit", "write", "shell", "cell", "solve", "remember", "mcp_call"], name)
 
 fn frozen_reason(frozen: String) -> String =
   if frozen == "plan" then "Not run: this session is in plan mode. Look at the project and write the plan: what you would change, in which files, in what order, and how each step would be checked. Nothing is changed and no command is run until the user approves the plan."
@@ -298,6 +307,7 @@ fn subject_of(name: String, arguments: String, root: String) -> (String, String)
       let arg = (k: String) => toolkit.str_arg(a, k)
       if name == "shell" then ("shell", arg("command"))
       else if name == "solve" then ("shell", arg("verify"))
+      else if name == "cell" then (name, arg("code"))
       else if name == "web_fetch" then ("web_fetch", "domain:" + host_of(arg("url")))
       else if name == "web_search" then (name, arg("query"))
       else if name == "skill" then (name, arg("name"))
@@ -318,7 +328,7 @@ fn host_of(url: String) -> String = {
 }
 
 test "a session that only looks keeps the tools that read and holds the ones that change" {
-  assert(list.all(["edit", "write", "shell", "solve", "remember"], changes))
+  assert(list.all(["edit", "write", "shell", "cell", "solve", "remember"], changes))
   assert(not list.any(["read", "outline", "search", "tree", "map", "skill", "web_search", "web_fetch"], changes))
   assert(string.contains(frozen_reason("plan"), "plan mode"))
   assert(string.contains(frozen_reason("look"), "only looks"))

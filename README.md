@@ -89,6 +89,7 @@ The model's tools are programs that already exist:
 | `web_search`, `web_fetch` | SearXNG, and Almide's `http` with every redirect checked |
 | `look` | a model that takes images (`COMIDE_IMAGE_MODEL`, default `cf:gemma-4-26b`): shown the image and a question, it answers in text |
 | `reference` | the language's own toolchain: the syntax as one checked program, a standard library module's functions (Almide) |
+| `cell` | the Almide compiler: a piece of Almide run once, whose `import`, `type`, `fn` and typed `let` / `var` stay for later cells ([docs/cells.md](docs/cells.md)) |
 
 A shell command, and the verify command `solve` would run, are asked about first.
 Pages are read only from the public web.
