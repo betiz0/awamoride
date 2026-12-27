@@ -18,10 +18,10 @@
 # touched, not even by --uninstall.
 #
 #   AWAMORIDE_RELEASE_BASE_URL   where the release is fetched from
-#                                (default: https://github.com/O6lvl4/awamoride/releases/download)
+#                                (default: https://github.com/betiz0/awamoride/releases/download)
 set -eu
 
-repo=O6lvl4/awamoride
+repo=betiz0/awamoride
 default_base=https://github.com/$repo/releases/download
 latest_api=https://api.github.com/repos/$repo/releases/latest
 
@@ -167,8 +167,8 @@ if [ -n "$found" ] && [ "$found" != "$root/bin/awamoride" ]; then
   note "      the one just installed is $root/bin/awamoride"
 fi
 if ! command -v almide > /dev/null 2>&1; then
-  note "note: almide is not on PATH. awamoride runs without it; the Almide toolchain is"
-  note "      needed only to build from source."
+  note "note: almide is not on PATH. The cell tool and the Almide reference need it;"
+  note "      everything else works without it. See https://github.com/almide/almide"
 fi
 
 say "Installed awamoride $version"

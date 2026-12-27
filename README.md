@@ -35,7 +35,7 @@ until they pass.
 On Linux x86_64 this is all it takes (no root):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/O6lvl4/awamoride/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/betiz0/awamoride/main/scripts/install.sh | sh
 ```
 
 `VERSION=0.1.0` installs that version, `--uninstall` removes it. It goes in
