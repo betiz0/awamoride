@@ -11,9 +11,9 @@ permissions:
 
 jobs:
   release:
-    # 22.04 on purpose: golemide built on a newer image asks for glibc 2.39, and the
-    # release has to run on the older glibc a 22.04 has.
-    runs-on: ubuntu-22.04
+    # Almide 0.71.3 is published for glibc 2.39, so it starts on 24.04 and not on 22.04.
+    # What it builds here asks for the same glibc.
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -40,6 +40,8 @@ jobs:
           ls -l dist
 
       - name: ci/check.sh with the bundled golemide
+        env:
+          TERM: xterm-256color
         run: |
           set -euo pipefail
           tar xzf dist/awamoride-linux-x64.tar.gz -C dist

@@ -32,7 +32,7 @@ until they pass.
 
 ## Setup
 
-On Linux x86_64 this is all it takes (no root):
+On Linux x86_64 with glibc 2.39 or later (Ubuntu 24.04, Debian 13) this is all it takes (no root):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/betiz0/awamoride/main/scripts/install.sh | sh

@@ -31,7 +31,7 @@ comide errand "make the build pass"   # 1 つのタスクを、誰も見てい�
 
 ## セットアップ
 
-Linux x86_64 なら、これだけで入ります（root 不要）:
+Linux x86_64（glibc 2.39 以降。Ubuntu 24.04、Debian 13 など）なら、これだけで入ります（root 不要）:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/betiz0/awamoride/main/scripts/install.sh | sh
