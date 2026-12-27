@@ -47,7 +47,6 @@ import self.waiting
 import self.watch
 
 let MAX_TOKENS = 65536
-let CALL_MAX_MS = 930000
 let STOP_ROUNDS = 5
 
 // One tool, as a line the model reads: its name, what it does, and its arguments. The
@@ -164,20 +163,21 @@ effect fn heard(opts: options.Options, scratch: String, n: Int, messages: List[V
   let fake = string.trim(env.get("COMIDE_FAKE") ?? "")
   if fake != "" then ok(some(talk.ask(n, opts.model, messages, [], MAX_TOKENS)!))
   else {
-    let once: Result[exchange.Reply?, String] = match model.start(opts.model, messages, [], MAX_TOKENS, "", scratch) {
+    let once: Result[exchange.Reply?, String] = match model.start(opts.model, messages, [], MAX_TOKENS, opts.effort, scratch) {
       err(e) => err(e),
       ok(c) => {
         let t0 = datetime.now_ms()
+        let most = model.wait_max_s()!
         var frame = 0
         var interrupted = false
-        while not model.is_done(c)! and datetime.now_ms() - t0 <= CALL_MAX_MS and not interrupted {
+        while not model.is_done(c)! and datetime.now_ms() - t0 <= most * 1000 and not interrupted {
           interrupted = waiting.pause(opts)!
           if opts.live and opts.ui.color then io.print(ui.waiting(opts.ui, frame / 3, (datetime.now_ms() - t0) / 1000, "Working", if opts.tui then waiting.hint(opts, "esc to interrupt")! else ""))
           frame = frame + 1
         }
         if opts.live and opts.ui.color then io.print(ui.clear_line(opts.ui))
         if interrupted then { model.abandon(c)!; ok(none) }
-        else if not model.is_done(c)! then { model.abandon(c)!; err("request timeout: no complete answer within 930s") }
+        else if not model.is_done(c)! then { model.abandon(c)!; err("request timeout: no complete answer within " + int.to_string(most) + "s") }
         else match model.settle(c) {
           err(e) => err(e),
           ok(r) => ok(some(exchange.Reply { content: r.content, reasoning: r.reasoning, calls: [], finish: r.finish,

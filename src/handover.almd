@@ -98,7 +98,7 @@ type Note = { messages: List[Value], cost_usd: Float, before: Int, after: Int, k
 effect fn written(talk_model: String, effort: String, scratch: String, messages: List[Value], working_on: String, goal: String) -> Result[Note, String] = {
   let named = string.trim(env.get("COMIDE_SUMMARY_MODEL") ?? "")
   let writer = if named == "" then talk_model else named
-  let r = model.ask(writer, request(messages), NOTE_MAX_TOKENS, effort, scratch)!
+  let r = model.ask(writer, request(messages), NOTE_MAX_TOKENS, model.effort_or_default(writer, if writer == talk_model then effort else ""), scratch)!
   if string.trim(r.content) == "" then err("the note came back empty")
   else {
     let out = replaced(messages, r.content, working_on, goal)

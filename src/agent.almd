@@ -850,7 +850,10 @@ comide [run PROMPT | -p PROMPT] [--continue | --resume ID] [--root DIR] [--model
                                      any OpenAI-compatible service: NAME_API_KEY, and
                                      NAME_BASE_URL for one comide does not know
                      claude, claude:opus  Claude Code's `claude -p`, on your Claude login
-  --effort E       reasoning effort, sent to Cloudflare only: low (default), medium, high
+  --effort E       reasoning effort (low, medium, high, xhigh, ...), sent as written to the
+                   service the model runs on; one that does not know the word may refuse
+                   the call. Without it the model reasons as its maker set it to, except
+                   that --loop tools and the hand-over note ask Cloudflare for low
   --plan           plan mode: look and answer with a plan; nothing is changed and no
                    command is run. /go in a conversation approves it; after `run`,
                    `comide run "go ahead" --continue` carries it out
@@ -884,6 +887,9 @@ A conversation that outgrows the model is replaced by a note about it, written b
 COMIDE_SUMMARY_MODEL (default: the conversation's model) once a call's input passes
 COMIDE_COMPACT_TOKENS (default 120000).
 
+A call of the model may take COMIDE_CALL_TIMEOUT_S seconds (default 900) and send nothing
+for COMIDE_CALL_IDLE_S (default 120). Raise both for a slow model on your own machine.
+
 In a conversation: /help /clear /compact /cost /go /goal /memory /model /plan /yes /transcript /exit
 """
 
@@ -902,7 +908,7 @@ effect fn cli(raw: List[String]) -> Int = {
       // loop behind `solve` stays on golemide's own default, flash, which is where the
       // many cheap calls are and where golemide was measured.
       model: opt(args, "--model") ?? "cf:glm-5.3",
-      effort: opt(args, "--effort") ?? "low",
+      effort: opt(args, "--effort") ?? "",
       max_steps: int.parse(opt(args, "--max-steps") ?? "40") ?? 40,
       max_tokens: 16384,
       yes: has(args, "--yes"),

@@ -6,8 +6,9 @@
 // is written and stopped on Esc, curl bounding it in time, the cost from each
 // provider's own meter. The same module serves golemide, so one model id means the same
 // in both. What stays here are the names the loop uses, and two choices of comide's:
-//   - reasoning effort goes to Cloudflare only; elsewhere it is an error on a model that
-//     does not reason
+//   - a reasoning effort the person asked for (--effort) goes to every provider. With none
+//     asked for, only Cloudflare is sent one, `low`: elsewhere it is an error on a model
+//     that does not reason
 //   - claude -p keeps its session between the calls of one comide process, in the
 //     scratch directory, so each call sends only what is new
 
@@ -23,7 +24,21 @@ type Reply = { content: String, reasoning: String, calls: List[ToolCall], finish
 
 type Call = { pending: live.Pending }
 
-let LIMITS = live.Limits { total_s: 900, idle_s: 120 }
+// How long one call may take in all, and how long it may send nothing. A model run on the
+// person's own machine can read a long conversation for minutes before its first word.
+let TOTAL_S = 900
+let IDLE_S = 120
+
+fn seconds_from(v: String, otherwise: Int) -> Int = match int.parse(string.trim(v)) { ok(n) => if n > 0 then n else otherwise, err(_) => otherwise }
+
+effect fn limits() -> live.Limits = live.Limits {
+  total_s: seconds_from(env.get("COMIDE_CALL_TIMEOUT_S") ?? "", TOTAL_S),
+  idle_s: seconds_from(env.get("COMIDE_CALL_IDLE_S") ?? "", IDLE_S),
+}
+
+// How long the loops wait for a call before they give it up: a little past the call's own
+// limit, which ends it first and says why.
+effect fn wait_max_s() -> Int = limits()!.total_s + 30
 
 // Where a model id goes, checked at start and on /model: a missing key is one line.
 effect fn endpoint_of(model: String) -> Result[Unit, String] = {
@@ -31,14 +46,17 @@ effect fn endpoint_of(model: String) -> Result[Unit, String] = {
   ok(())
 }
 
-fn effort_for(model: String, effort: String) -> String =
-  if (live.split_model(model)).0 == "cf" then effort else ""
+fn effort_or_default(model: String, asked: String) -> String =
+  if asked != "" then asked
+  else if (live.split_model(model)).0 == "cf" then "low"
+  else ""
 
 // Failures go back as almai.core's words for them ("status 429: ...", "transport: ..."),
 // which the loop's retry reads.
+// `effort` is sent as it is given, "" sending none.
 effect fn start(model: String, messages: List[Value], tools: List[Value], max_tokens: Int, effort: String, scratch: String) -> Result[Call, String] =
   match live.start(live.Request { model: model, messages: messages, tools: tools, max_tokens: max_tokens,
-    effort: effort_for(model, effort), session: scratch + "/claude-session.json" }, LIMITS) {
+    effort: effort, session: scratch + "/claude-session.json" }, limits()!) {
     ok(p) => ok(Call { pending: p }),
     err(e) => err(core.error_text(e)),
   }
@@ -51,13 +69,14 @@ effect fn abandon(c: Call) -> Unit = live.cancel(c.pending)!
 
 // A request with no tools, waited for without showing it: the calls comide makes for
 // itself (a hand-over note), where there is nothing to stream to the person.
-let ASK_MAX_MS = 600000
+let ASK_MAX_S = 600
 
 effect fn ask(model: String, messages: List[Value], max_tokens: Int, effort: String, scratch: String) -> Result[Reply, String] = {
   let c = start(model, messages, [], max_tokens, effort, scratch)!
   let t0 = datetime.now_ms()
-  while not is_done(c)! and datetime.now_ms() - t0 <= ASK_MAX_MS { env.sleep_ms(100) }
-  if not is_done(c)! then { abandon(c)!; err("request timeout: no complete answer within 600s") }
+  let most = int.max(ASK_MAX_S, if string.trim(env.get("COMIDE_CALL_TIMEOUT_S") ?? "") == "" then 0 else wait_max_s()!)
+  while not is_done(c)! and datetime.now_ms() - t0 <= most * 1000 { env.sleep_ms(100) }
+  if not is_done(c)! then { abandon(c)!; err("request timeout: no complete answer within " + int.to_string(most) + "s") }
   else settle(c)
 }
 
@@ -69,9 +88,18 @@ effect fn settle(c: Call) -> Result[Reply, String] =
       output_tokens: core.count(r.usage.output), ms: r.ms }),
   }
 
-test "reasoning effort goes to Cloudflare only" {
-  assert_eq(effort_for("cf:glm-5.3", "low"), "low")
-  assert_eq(effort_for("glm-5.3", "low"), "low")
-  assert_eq(effort_for("openrouter:x/y", "low"), "")
-  assert_eq(effort_for("claude", "low"), "")
+test "an effort asked for goes to every provider, and low to Cloudflare when none is" {
+  assert_eq(effort_or_default("cf:glm-5.3", ""), "low")
+  assert_eq(effort_or_default("glm-5.3", ""), "low")
+  assert_eq(effort_or_default("openrouter:x/y", ""), "")
+  assert_eq(effort_or_default("claude", ""), "")
+  assert_eq(effort_or_default("cf:glm-5.3", "high"), "high")
+  assert_eq(effort_or_default("local:qwen", "xhigh"), "xhigh")
+}
+
+test "a limit that is not a number of seconds leaves the usual one" {
+  assert_eq(seconds_from("3600", 900), 3600)
+  assert_eq(seconds_from("", 900), 900)
+  assert_eq(seconds_from("0", 900), 900)
+  assert_eq(seconds_from("an hour", 900), 900)
 }

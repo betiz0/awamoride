@@ -59,6 +59,11 @@ The conversation's model is `--model PROVIDER:MODEL` (or `/model`):
 | `NAME:MODEL` | any other OpenAI-compatible service: `NAME_BASE_URL` and `NAME_API_KEY` |
 | `claude`, `claude:opus` | Claude Code's `claude -p` on your Claude login; comide runs the tools |
 
+`--effort LEVEL` is sent as written to whichever service the model runs on (`claude -p`
+takes none). One call may take `$COMIDE_CALL_TIMEOUT_S` seconds (default 900) and send
+nothing for `$COMIDE_CALL_IDLE_S` (default 120); raise both for a slow model on your own
+machine.
+
 `solve` runs on golemide's own models unless `COMIDE_SOLVE_MODEL` (and
 `COMIDE_SOLVE_STRONG_MODEL`) name others, in the same form; its line says which model did
 the work. A `solve` may take `COMIDE_SOLVE_TIMEOUT_S` seconds (default 300), and golemide
