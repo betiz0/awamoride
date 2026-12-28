@@ -25,6 +25,7 @@
 import fs
 import json
 import self.term
+import self.ui
 
 fn told_file(path: String) -> String = path + ".told"
 fn after_file(path: String) -> String = path + ".after"
@@ -105,17 +106,18 @@ effect fn taken(file: String) -> Bool =
   if not fs.is_file(file) then false
   else { let _ = fs.remove(file); true }
 
-// What the waiting line says after its own hint.
-effect fn hint(path: String, base: String, width: Int) -> String =
-  if path == "" then base
+// What the waiting line says beside `stop`, its own hint, in parts (ui.almd).
+effect fn hint(path: String, stop: String) -> ui.Beside =
+  if path == "" then { ...ui.nothing_beside(), stop: stop }
   else {
-    let now = string.replace(draft(path)!, "\n", " ")
+    let now = draft(path)!
     let n_told = list.len(told(path)!)
     let n_after = list.len(after(path)!)
     let waiting = list.join(list.filter([if n_told > 0 then int.to_string(n_told) + " for the next step" else "", if n_after > 0 then int.to_string(n_after) + " for after" else ""], (p) => p != ""), ", ")
-    list.join(list.filter([base,
-      if waiting == "" then "" else waiting + (if now == "" then " (↑ takes one back)" else ""),
-      if string.starts_with(string.trim(now), "/") then "❯ " + string.take_end(now, int.max(10, width - 96)) + "▏ enter: done when this request ends · esc: stop and do it now"
-        else if now != "" then "❯ " + string.take_end(now, int.max(10, width - 96)) + "▏ enter: next step · tab: after · esc: stop and send now"
-        else if waiting == "" then "type to tell comide more" else if n_told > 0 then "esc: stop and send now" else ""], (p) => p != ""), " · ")
+    let more = if string.starts_with(string.trim(now), "/") then "enter: done when this request ends · esc: stop and do it now"
+      else if now != "" then "enter: next step · tab: after · esc: stop and send now"
+      else if waiting == "" then "type to tell comide more"
+      else if n_told > 0 then "esc: stop and send now"
+      else ""
+    { ...ui.nothing_beside(), stop: stop, held: if waiting != "" and now == "" then waiting + " (↑ takes one back)" else waiting, typed: now, more: more }
   }

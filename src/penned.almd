@@ -172,7 +172,7 @@ effect fn heard(opts: options.Options, scratch: String, n: Int, messages: List[V
         var interrupted = false
         while not model.is_done(c)! and datetime.now_ms() - t0 <= most * 1000 and not interrupted {
           interrupted = waiting.pause(opts)!
-          if opts.live and opts.ui.color then io.print(ui.waiting(opts.ui, frame / 3, (datetime.now_ms() - t0) / 1000, "Working", if opts.tui then waiting.hint(opts, "esc to interrupt")! else ""))
+          if opts.live and opts.ui.color then io.print(ui.waiting(opts.ui, frame / 3, (datetime.now_ms() - t0) / 1000, "Working", if opts.tui then waiting.hint(opts, "esc to interrupt")! else ui.nothing_beside()))
           frame = frame + 1
         }
         if opts.live and opts.ui.color then io.print(ui.clear_line(opts.ui))
@@ -288,9 +288,8 @@ effect fn confined_call(opts: options.Options, setup: toolkit.Setup, a: Value) -
       while not shell.finished(now, n)! and datetime.now_ms() - t0 < wait_s * 1000 and not interrupted {
         interrupted = waiting.pause(opts)!
         if frame % 5 == 0 then { last = shell.last_line(now, n)! }
-        let room = int.max(10, opts.ui.width - 40)
         io.print(ui.waiting(opts.ui, frame / 3, (datetime.now_ms() - t0) / 1000, "Running, confined",
-          list.join(list.filter([waiting.hint(opts, "esc to stop")!, string.take(last, room)], (p) => p != ""), " · ")))
+          { ...waiting.hint(opts, "esc to stop")!, output: last }))
         frame = frame + 1
       }
       io.print(ui.clear_line(opts.ui))
@@ -320,9 +319,8 @@ effect fn local_call(opts: options.Options, sh: shell.Shell, a: Value) -> (shell
       while not shell.finished(now, n)! and datetime.now_ms() - t0 < wait_s * 1000 and not interrupted {
         interrupted = waiting.pause(opts)!
         if frame % 5 == 0 then { last = shell.last_line(now, n)! }
-        let room = int.max(10, opts.ui.width - 40)
         io.print(ui.waiting(opts.ui, frame / 3, (datetime.now_ms() - t0) / 1000, "Running",
-          list.join(list.filter([if opts.tui then waiting.hint(opts, "esc to stop")! else "", string.take(last, room)], (p) => p != ""), " · ")))
+          { ...(if opts.tui then waiting.hint(opts, "esc to stop")! else ui.nothing_beside()), output: last }))
         frame = frame + 1
       }
       io.print(ui.clear_line(opts.ui))

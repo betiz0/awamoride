@@ -88,8 +88,8 @@ effect fn settled(opts: options.Options) -> Unit =
     }
   }
 
-// What the waiting line says after its own hint.
-effect fn hint(opts: options.Options, base: String) -> String = aside.hint(opts.aside, base, opts.ui.width)!
+// What the waiting line says beside `stop`, its own hint, in parts (ui.almd).
+effect fn hint(opts: options.Options, stop: String) -> ui.Beside = aside.hint(opts.aside, stop)!
 
 // What was handed over, taken: said to the model as this, and not again.
 effect fn told(opts: options.Options) -> String =
@@ -143,7 +143,7 @@ effect fn progress(opts: options.Options, c: model.Call, shown: Shown, frame: In
     println((if shown.printed == 0 then "\n" else "") + convo.answer_lines(u, string.slice(text, shown.printed, upto), shown.printed == 0))
     Shown { printed: upto, spinning: false }
   } else if shown.printed == 0 and u.color then {
-    io.print(ui.waiting(u, frame / 3, (datetime.now_ms() - t0) / 1000, "Thinking", if opts.tui then hint(opts, "esc to interrupt")! else ""))
+    io.print(ui.waiting(u, frame / 3, (datetime.now_ms() - t0) / 1000, "Thinking", if opts.tui then hint(opts, "esc to interrupt")! else ui.nothing_beside()))
     Shown { printed: 0, spinning: true }
   } else shown
 }

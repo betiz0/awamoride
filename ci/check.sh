@@ -828,6 +828,74 @@ EOF
 has "a /command entered mid-request is not told to the model; it is done when the request ends" "^command True$" "$tmp/pt10.out"
 has "a request that took a while is announced to the terminal when it ends" "^announced True$" "$tmp/pt10.out"
 
+# The waiting line on a terminal 45 columns wide, as a telephone held upright is. It is one
+# line, drawn again in the same place, whatever a command prints and whatever is typed: a
+# line that wrapped would be drawn a row lower each time. Two conversations at once: one
+# waits for a command that prints a long line of Japanese and then colour and a carriage
+# return, the other for the model (three seconds late), which gives a long answer.
+rm -rf "$tmp/fake12" "$tmp/pt12" "$tmp/fake13" "$tmp/pt13"; mkdir -p "$tmp/fake12" "$tmp/pt12" "$tmp/fake13" "$tmp/pt13"
+python3 - "$tmp/fake12" "$tmp/fake13" <<'EOF'
+import json, sys
+def say(commands, done=False, analysis="a"):
+    return {"content": json.dumps({"analysis": analysis, "plan": "p", "commands": commands, "task_complete": done})}
+command = "echo '" + "長い日本語の出力" * 15 + "'; sleep 2; printf '\\033[35m10%%\\r\\033[35m20%%\\033[0m'; sleep 4"
+answer = " ".join(f"word{i}" for i in range(60))
+for i, x in enumerate([say([{"command": command, "wait_s": 15}]), say([], True, "Done."), say([], True, "Done.")], 1):
+    json.dump(x, open(f"{sys.argv[1]}/reply-{i}.json", "w"))
+for i in (1, 2):
+    json.dump(dict(say([], True, answer), delay=3 if i == 1 else 0), open(f"{sys.argv[2]}/reply-{i}.json", "w"))
+EOF
+port13=${FAKE_PORT_WAITING:-18943}
+python3 "$here/ci/fake-model.py" "$port13" "$tmp/fake13" & fake13=$!
+python3 -c 'import time; time.sleep(0.7)'
+( cd "$tmp/pt12" && HOME="$tmp/home" PTY_SIZE=45x20 LOCAL_BASE_URL=http://127.0.0.1:9/v1 LOCAL_API_KEY=none COMIDE_SEARXNG_URL=http://127.0.0.1:9 COMIDE_FAKE="$tmp/fake12" \
+    python3 "$here/ci/pty-drive.py" 14 'go@2,\r@2.5,use tabs@7,\x03@12,\x03@12.4' -- "$here/comide" --yes --model local:stand-in > "$tmp/pt12.raw" 2>&1 ) & run12=$!
+( cd "$tmp/pt13" && HOME="$tmp/home" PTY_SIZE=45x20 LOCAL_BASE_URL="http://127.0.0.1:$port13/v1" LOCAL_API_KEY=none COMIDE_SEARXNG_URL=http://127.0.0.1:9 \
+    python3 "$here/ci/pty-drive.py" 12 'go@2,\r@2.5,\x03@10,\x03@10.4' -- "$here/comide" --yes --model local:stand-in > "$tmp/pt13.raw" 2>&1 ) & run13=$!
+wait "$run12"; wait "$run13"
+kill "$fake13" 2> /dev/null || true
+cat > "$tmp/waiting.py" <<'EOF'
+# Every drawing of the waiting line in what a terminal was sent, looked at one by one.
+import json, re, sys, unicodedata
+raw = open(sys.argv[1], encoding="utf-8", errors="replace", newline="").read()
+states = sys.argv[2]
+starts = [m.start() for m in re.finditer(r"\r(?:\x1b\[[0-9;?]*[A-Za-z])*[✻✦✧✶]", raw)]
+drawn = []
+for at, end in zip(starts, starts[1:] + [len(raw)]):
+    # Up to the end of the line that is drawn, or to where it is cleared.
+    text = raw[at:end]
+    clear = text.find("\r\x1b[K", 1)
+    drawn.append(text if clear < 0 else text[:clear])
+whole = [re.fullmatch(r"\r\x1b\[\?7l(.*)\x1b\[K\x1b\[\?7h", t, re.S) for t in drawn]
+# comide's own colours there are yellow and dim.
+seen = [re.sub(r"\x1b\[(?:0|2|33)m", "", m.group(1) if m else t) for m, t in zip(whole, drawn)]
+width = lambda t: sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in t)
+print("drawn", len(drawn) >= 10 and all(re.match(rf"[✻✦✧✶] (?:{states})… \d+s", t) for t in seen))
+print("unwrapped", all(whole))
+print("clean", not any(unicodedata.category(c) == "Cc" for t in seen for c in t))
+print("narrow", all(width(t) < 45 for t in seen))
+if len(sys.argv) > 3:
+    given = json.load(open(sys.argv[3]))["messages"][-1]["content"]
+    print("typed", any(re.search(r"\d+s .*❯ use tabs▏", t) for t in seen))
+    print("written over", any("20%" in t for t in seen) and not any("10%" in t for t in seen))
+    print("given", "長い日本語の出力" * 15 in given)
+else:
+    print("answer", " ".join(f"word{i}" for i in range(60)) in raw)
+EOF
+python3 "$tmp/waiting.py" "$tmp/pt12.raw" Running "$tmp/fake12/request-2.json" > "$tmp/pt12.out"
+python3 "$tmp/waiting.py" "$tmp/pt13.raw" "Thinking|Working" > "$tmp/pt13.out"
+for n in 12 13; do
+  what=$([ "$n" = 12 ] && echo "waiting for a command" || echo "waiting for the model")
+  has "45 columns, $what: the waiting line is drawn again and again" "^drawn True$" "$tmp/pt$n.out"
+  has "45 columns, $what: wrapping is off while it is drawn, and on again" "^unwrapped True$" "$tmp/pt$n.out"
+  has "45 columns, $what: no line end or control sequence but comide's own is in it" "^clean True$" "$tmp/pt$n.out"
+  has "45 columns, $what: it is narrower than the terminal" "^narrow True$" "$tmp/pt$n.out"
+done
+has "what is typed is on it, narrow as it is" "^typed True$" "$tmp/pt12.out"
+has "of what a command writes over, the last is on it" "^written over True$" "$tmp/pt12.out"
+has "and the model is given the whole of what the command printed" "^given True$" "$tmp/pt12.out"
+has "a long answer after the wait is printed whole" "^answer True$" "$tmp/pt13.out"
+
 # Images. The conversation's model may take none, so `look` shows the image to a model
 # that does (here a stand-in that speaks HTTP) and gives back what it said. Ctrl+V takes
 # the image on the clipboard (here a command that stands in for it: the checks do not

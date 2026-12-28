@@ -4,8 +4,10 @@ and prints what the screen was sent. Ends the program after a time limit, whatev
   ptydrive.py SECONDS 'KEYS@T,KEYS@T,...' -- program args...
 
 KEYS is a Python string literal body (\\x7f, \\r); T is seconds from the start.
+PTY_SIZE=COLUMNSxROWS (45x20) in the environment is the size of the terminal; without it
+the terminal does not say its size (0 by 0).
 """
-import os, pty, re, select, signal, sys, time
+import fcntl, os, pty, re, select, signal, struct, sys, termios, time
 
 limit = float(sys.argv[1])
 steps = []
@@ -14,9 +16,13 @@ for part in sys.argv[2].split(","):
     steps.append((float(at), keys.encode("utf-8").decode("unicode_escape").encode("latin-1").decode("utf-8", "replace")
                   if "\\" in keys else keys))
 argv = sys.argv[sys.argv.index("--") + 1:]
+size = os.environ.get("PTY_SIZE", "")
 
 pid, fd = pty.fork()
 if pid == 0:
+    if size:
+        columns, rows = map(int, size.split("x"))
+        fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
     os.execvp(argv[0], argv)
 t0 = time.time()
 out = b""

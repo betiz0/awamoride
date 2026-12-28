@@ -96,10 +96,115 @@ fn banner(u: Ui, model: String, root: String) -> String = {
 fn prompt_rule(u: Ui) -> String = dim(u, string.repeat("─", u.width))
 fn prompt_head(u: Ui) -> String = cyan(u, "❯ ")
 
-// One line, rewritten in place, while the model is still quiet.
-fn waiting(u: Ui, frame: Int, seconds: Int, what: String, hint: String) -> String = {
+// ---- the waiting line ----------------------------------------------------------------
+
+// What stands on the waiting line after the state and the seconds, each part on its own
+// and "" when there is none, so that what does not fit is left out by the part:
+//   stop    how to stop what is running
+//   held    how many lines wait to be told, or are put by
+//   typed   what the person is typing, as they typed it
+//   more    the rest of what the keys do
+//   output  the last line a command has printed, as it printed it
+type Beside = { stop: String, held: String, typed: String, more: String, output: String }
+
+fn nothing_beside() -> Beside = Beside { stop: "", held: "", typed: "", more: "", output: "" }
+
+// The most characters of a text that are looked at for the waiting line, which is drawn
+// ten times a second: a command may print a megabyte with no line end.
+let MOST_LOOKED_AT = 2000
+// The fewest columns worth giving to a command's output that has to be cut.
+let LEAST_OUTPUT = 10
+let PART_MARK = " · "
+let TYPED_MARK = "❯ "
+let CURSOR_MARK = "▏"
+
+fn code_in(c: String, from: Int, to: Int) -> Bool = match string.to_codepoint(c) { some(cp) => cp >= from and cp <= to, none => false }
+
+// What follows `ESC [` once the sequence has ended: parameters, then one final character.
+fn after_csi(s: String) -> String = {
+  let rest = string.to_list(s)
+  let params = list.len(list.take_while(rest, (c) => code_in(c, 32, 63)))
+  let final = list.get(rest, params) ?? ""
+  string.drop(s, if code_in(final, 64, 126) then params + 1 else params)
+}
+
+// A text without its `ESC [` sequences (colour, moving the cursor) and `ESC ]` sequences
+// (the title, links; ended by BEL or `ESC \\`), and with a space for every other control
+// character. On the waiting line any of them would be obeyed by the terminal.
+fn without_controls(s: String) -> String = {
+  let parts = string.split(s, "\u{1b}")
+  var out = list.first(parts) ?? ""
+  var i = 1
+  for p in list.drop(parts, 1) {
+    let rest = string.drop(p, 1)
+    let next = list.get(parts, i + 1) ?? ""
+    let before = list.get(parts, i - 1) ?? ""
+    let ends_title = i > 1 and string.starts_with(p, "\\") and string.starts_with(before, "]") and not string.contains(before, "\u{07}")
+    out = out + (
+      if string.starts_with(p, "[") then after_csi(rest)
+      else if string.starts_with(p, "]") then match string.index_of(rest, "\u{07}") {
+        some(at) => string.drop(rest, at + 1),
+        none => if string.starts_with(next, "\\") then "" else " " + rest,
+      }
+      else if ends_title then rest
+      else " " + p)
+    i = i + 1
+  }
+  list.join(list.map(string.to_list(out), (c) => if code_in(c, 0, 31) or code_in(c, 127, 159) then " " else c), "")
+}
+
+// A line of output as it would be seen: of what was written over with carriage returns,
+// the last that is not blank.
+fn seen_output(s: String) -> String = {
+  var seen = ""
+  for part in list.reverse(string.split(s, "\r")) {
+    if seen == "" then { seen = string.trim(without_controls(string.take(part, MOST_LOOKED_AT))) }
+  }
+  seen
+}
+
+// What is typed, on one line. Nothing of it was written over, so a carriage return is a
+// space like the rest.
+fn seen_typed(s: String) -> String = without_controls(string.take_end(s, MOST_LOOKED_AT))
+
+// The end of `s` that fits in `room` columns, with an ellipsis when something was cut.
+fn fit_end(s: String, room: Int) -> String =
+  if columns(s) <= room then s
+  else string.reverse(fit(string.reverse(s), room))
+
+// What is put after the state, in at most `room` columns. The parts are chosen in the
+// order they matter (what is typed, how to stop, what is held, the other keys, the
+// output) and shown in the order they are read. A hint is there whole or not at all.
+fn beside(b: Beside, room: Int) -> String = {
+  let gap = columns(PART_MARK)
+  let raw = seen_typed(b.typed)
+  let around = columns(TYPED_MARK) + columns(CURSOR_MARK)
+  let typed = if raw == "" then "" else TYPED_MARK + fit_end(raw, room - gap - around) + CURSOR_MARK
+  var left = room - (if typed == "" then 0 else gap + columns(typed))
+  let stop = if gap + columns(b.stop) <= left then b.stop else ""
+  if stop != "" then { left = left - gap - columns(stop) }
+  let held = if gap + columns(b.held) <= left then b.held else ""
+  if held != "" then { left = left - gap - columns(held) }
+  // The keys for what is typed stand right after it.
+  let more_gap = if typed == "" then PART_MARK else " "
+  let more = if b.more != "" and columns(more_gap + b.more) <= left then more_gap + b.more else ""
+  left = left - columns(more)
+  let printed = seen_output(b.output)
+  let output = if gap + columns(printed) <= left or left - gap >= LEAST_OUTPUT then fit(printed, left - gap) else ""
+  let marked = (s: String) => if s == "" then "" else PART_MARK + s
+  marked(stop) + marked(held) + marked(typed) + more + marked(output)
+}
+
+// One line, rewritten in place, while something is waited for. It is kept a column short
+// of the width, and the terminal is told not to wrap while it is drawn: the width is
+// measured only between requests, and a line that wrapped would be drawn again a row
+// lower each time. Both are in the one print, so no way out leaves the wrapping off.
+fn waiting(u: Ui, frame: Int, seconds: Int, what: String, b: Beside) -> String = {
   let spin = list.get(["✻", "✦", "✧", "✶"], frame % 4) ?? "✻"
-  "\r" + yellow(u, spin) + " " + yellow(u, what + "…") + dim(u, " " + int.to_string(seconds) + "s" + (if hint == "" then "" else " · " + hint)) + "\u{1b}[K"
+  let doing = what + "…"
+  let since = " " + int.to_string(seconds) + "s"
+  let room = u.width - 1 - columns(spin + " " + doing + since)
+  "\r\u{1b}[?7l" + yellow(u, spin) + " " + yellow(u, doing) + dim(u, since + beside(b, room)) + "\u{1b}[K\u{1b}[?7h"
 }
 
 fn clear_line(u: Ui) -> String = if u.color then "\r\u{1b}[K" else "\n"
@@ -253,9 +358,67 @@ test "a long project path keeps its end" {
   assert_eq(fit_path("/private/tmp/scratchpad/shop", 10), "…hpad/shop")
 }
 
+test "what a command writes over is not on the waiting line, nor what it tells the terminal" {
+  assert_eq(seen_output("10%\r20%"), "20%")
+  assert_eq(seen_output("10%\r20%\r"), "20%")
+  assert_eq(seen_output("20%\r\u{1b}[K"), "20%")
+  assert_eq(seen_output("\u{1b}[1;32mgreen\u{1b}[0m \u{1b}[2Aup\u{1b}[?25l"), "green up")
+  assert_eq(seen_output("\u{1b}]0;title\u{07}one \u{1b}]8;;http://x\u{1b}\\link\u{1b}]8;;\u{1b}\\"), "one link")
+  assert_eq(seen_output("a\tb\u{08}c\u{7f}d\u{9b}e"), "a b c d e")
+  assert_eq(seen_output("cut short\u{1b}[3"), "cut short")
+  assert_eq(seen_output("天気\u{1b}[31m晴れ"), "天気晴れ")
+  assert_eq(seen_output(""), "")
+  // What was typed was not written over: all of it is there.
+  assert_eq(seen_typed("one\rtwo\nthree\u{1b}[31m!"), "one two three!")
+}
+
+// The waiting line as it is seen: without colour, and without what is said to the terminal.
+fn seen_waiting(width: Int, what: String, b: Beside) -> String =
+  without_controls(string.drop(waiting(Ui { color: true, width: width }, 0, 3, what, b), 1))
+
+test "the waiting line is narrower than the screen, whatever is on it" {
+  let typed_keys = "enter: next step · tab: after · esc: stop and send now"
+  let japanese = string.repeat("長い日本語の出力", 20)
+  for width in [45, 80, 100] {
+    for what in ["Thinking", "Running, confined"] {
+      for typed in ["", "use tabs", string.repeat("x", 100), string.repeat("天気", 50)] {
+        for held in ["", "2 for the next step, 1 for after"] {
+          for output in ["", "ok", japanese] {
+            let line = seen_waiting(width, what, Beside { stop: "esc to stop", held: held, typed: typed, more: typed_keys, output: output })
+            assert(columns(line) <= width - 1)
+            assert(string.starts_with(line, "✻ " + what + "… 3s"))
+          }
+        }
+      }
+    }
+  }
+}
+
+test "what is typed is the last to be left out of the waiting line" {
+  let quiet = { ...nothing_beside(), stop: "esc to stop", more: "type to tell comide more" }
+  let typing = { ...nothing_beside(), stop: "esc to stop", typed: "use tabs", more: "enter: next step · tab: after · esc: stop and send now" }
+  assert_eq(seen_waiting(45, "Running", { ...typing, output: string.repeat("出力", 40) }), "✻ Running… 3s · esc to stop · ❯ use tabs▏")
+  let long = seen_waiting(45, "Running", { ...typing, typed: string.repeat("x", 90) + "0123456789" })
+  assert(string.contains(long, "❯ …xx"))
+  assert(string.ends_with(long, "0123456789▏"))
+  assert(string.contains(seen_waiting(45, "Running", { ...quiet, output: string.repeat("出力", 40) }), "3s · esc to stop"))
+  // All of it, where there is room for all of it, however short the last part.
+  assert_eq(seen_waiting(100, "Running", { ...quiet, output: "step 4 of 9" }), "✻ Running… 3s · esc to stop · type to tell comide more · step 4 of 9")
+  assert_eq(seen_waiting(120, "Running", { ...typing, output: "ok" }), "✻ Running… 3s · esc to stop · ❯ use tabs▏ enter: next step · tab: after · esc: stop and send now · ok")
+  assert_eq(seen_waiting(45, "Running", { ...nothing_beside(), stop: "esc to stop", output: "123456789012345" }), "✻ Running… 3s · esc to stop · 1234567890123…")
+}
+
 test "the waiting line rewrites itself in place" {
   let u = Ui { color: true, width: 72 }
-  assert(string.starts_with(waiting(u, 0, 3, "Thinking", ""), "\r"))
-  assert(string.contains(waiting(u, 1, 3, "Thinking", ""), "3s"))
-  assert(string.contains(waiting(u, 5, 12, "Running", "esc to interrupt"), "Running"))
+  let line = waiting(u, 5, 12, "Running", { ...nothing_beside(), stop: "esc to interrupt" })
+  assert(string.starts_with(waiting(u, 0, 3, "Thinking", nothing_beside()), "\r"))
+  assert(string.contains(waiting(u, 1, 3, "Thinking", nothing_beside()), "3s"))
+  assert(string.starts_with(line, "\r"))
+  assert(string.contains(line, "Running"))
+  // Wrapping is off for the line and back on after it, once each.
+  let off = string.split(line, "\u{1b}[?7l")
+  assert_eq(list.len(off), 2)
+  assert_eq(list.len(string.split(line, "\u{1b}[?7h")), 2)
+  assert(string.ends_with(list.get(off, 1) ?? "", "\u{1b}[?7h"))
+  assert(not string.contains(line, "\n"))
 }
