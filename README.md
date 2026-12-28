@@ -39,8 +39,19 @@ curl -fsSL https://raw.githubusercontent.com/betiz0/awamoride/main/scripts/insta
 ```
 
 `VERSION=0.1.0` installs that version, `--uninstall` removes it. It goes in
-`~/.awamoride/` and leaves `~/.comide` and `~/.config/comide` alone. Below is the way
-for those who build from source.
+`~/.awamoride/` and leaves `~/.comide` and `~/.config/comide` alone.
+
+Once it is installed, it updates itself:
+
+```sh
+awamoride update          # the latest stable release, when it is newer
+awamoride update 0.1.1    # that version: an older one or a prerelease will do too
+```
+
+Without a version only stable releases count; a prerelease such as `0.2.0-rc.2` has to be
+named. `0.1.1` and earlier have no `update`: run `install.sh` once more to leave them.
+
+Below is the way for those who build from source.
 
 1. **Almide** 0.70.0 or later.
 2. **golemide 0.2.0 or later** on `PATH`. comide's edits and `solve` go through it,

@@ -75,6 +75,8 @@ fi
 
 # --- the archive -----------------------------------------------------------------
 cp "$here/bin/awamoride" "$here/bin/comide" "$stage/bin/"
+# What `awamoride update` runs.
+cp "$here/scripts/install.sh" "$stage/libexec/install.sh"
 printf '%s\n' "$version" > "$stage/VERSION"
 
 cp "$here/LICENSE" "$stage/licenses/LICENSE"

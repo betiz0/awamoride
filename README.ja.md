@@ -38,8 +38,19 @@ curl -fsSL https://raw.githubusercontent.com/betiz0/awamoride/main/scripts/insta
 ```
 
 `VERSION=0.1.0` を付ければその版を、`--uninstall` を付ければ外します。入る場所は
-`~/.awamoride/` で、`~/.comide` と `~/.config/comide` は触りません。以下は、ソースから
-組み立てる人向けの手順です。
+`~/.awamoride/` で、`~/.comide` と `~/.config/comide` は触りません。
+
+入れた後は、コマンドで更新できます:
+
+```sh
+awamoride update          # 最新の安定版が今の版より新しければ、それに替える
+awamoride update 0.1.1    # その版に替える。古い版や prerelease も指定できる
+```
+
+版を指定しないときの対象は安定版だけです。`0.2.0-rc.2` のような prerelease は、版を指定して入れます。
+`0.1.1` 以前の版には `update` が無いので、最初の 1 回だけ `install.sh` で入れ直してください。
+
+以下は、ソースから組み立てる人向けの手順です。
 
 1. **Almide**：0.70.0 以降。
 2. **golemide 0.2.0 以降**を `PATH` に置く。comide の編集と `solve` は golemide を通ります。

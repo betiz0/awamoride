@@ -3,6 +3,8 @@
 # ships beside it in libexec/.
 #
 #   awamoride --version   awamoride's version, and comide's under it
+#   awamoride update      changes the installed version, with the install.sh that ships in
+#                         libexec/ (only for what install.sh put in ~/.awamoride)
 #   awamoride ...         everything else goes to bin/comide, which puts the terminal
 #                         back however the conversation ends
 #
@@ -16,7 +18,57 @@ done
 here=$(cd "$(dirname "$self")" && pwd)
 root=$(cd "$here/.." && pwd)
 
+update_usage() {
+  cat <<'EOF'
+usage: awamoride update [VERSION]
+
+  Without VERSION, installs the latest stable release when it is newer than the
+  version in use. With VERSION (such as 0.2.0 or 0.2.0-rc.1), installs that
+  release, whether it is newer, older or a prerelease.
+EOF
+}
+
+update_misused() { # update_misused WHY
+  printf 'error: %s\n' "$1" >&2
+  update_usage >&2
+  exit 2
+}
+
+update_refused() { # update_refused WHY
+  printf 'error: this awamoride cannot be updated: %s\n' "$1" >&2
+  exit 1
+}
+
+update() { # update [VERSION]
+  for arg in "$@"; do
+    case $arg in
+      -h|--help) update_usage; exit 0 ;;
+      -*) update_misused "unknown option: $arg" ;;
+      *[!0-9A-Za-z.-]*) update_misused "not a version: $arg" ;;
+    esac
+    printf '%s\n' "$arg" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' \
+      || update_misused "not a version: $arg"
+  done
+  [ $# -le 1 ] || update_misused "more than one version"
+
+  # Real paths, so that a home reached through a link is still the same place.
+  installed=
+  [ -z "${HOME:-}" ] || installed=$(cd "$HOME/.awamoride/versions" 2>/dev/null && pwd -P)
+  [ -n "$installed" ] && [ "$(cd "$root/.." && pwd -P)" = "$installed" ] \
+    || update_refused "$root was not put there by install.sh, which installs in ~/.awamoride/versions"
+  [ -f "$root/libexec/install.sh" ] \
+    || update_refused "$root/libexec/install.sh is missing; run install.sh again"
+
+  # install.sh takes a version from $VERSION too; here only the argument counts.
+  unset VERSION
+  exec sh "$root/libexec/install.sh" --update "$@"
+}
+
 case ${1-} in
+  update)
+    shift
+    update "$@"
+    ;;
   --version)
     version=dev
     [ -f "$root/VERSION" ] && version=$(cat "$root/VERSION")
