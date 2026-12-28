@@ -167,6 +167,15 @@ as they are now. Permission to run commands is not kept, and is asked for again.
 every tool's output, and the system prompt with your own instruction files and notes in
 it. The files are readable by you only, and are not in the project.
 
+The record also says, as `ended`, why the last request sent to the model ended:
+
+- `answer`: the model gave its last answer
+- `step_limit`: the limit of `--max-steps` was reached
+- `model_error`: the model could not be reached (what the provider said is not kept there)
+- `interrupted`: you stopped it
+- `unreadable`: reply after reply of the model could not be read
+- `repeating`: the model kept making the same calls
+
 Inside a conversation, `/resume` lists the project's earlier ones and goes on with the
 one you pick, and `/export` writes the conversation as a text to read: what was asked,
 what comide said and ran, and what came back, with long results cut and the system

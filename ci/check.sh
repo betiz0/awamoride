@@ -31,6 +31,37 @@ same() { # same WHAT EXPECTED ACTUAL
 has()  { # has WHAT NEEDLE FILE
   if grep -q -- "$2" "$3" 2>/dev/null; then say "ok: $1"; else bad "$1"; say "  no '$2' in $3"; fi
 }
+# Why the last request of a conversation ended, as its record says (sessions.almd). NAME is
+# the project's directory; the records are in $tmp/home.
+ended() { # ended NAME
+  python3 - "$tmp/home" "$1" <<'EOF'
+import glob, json, sys
+files = sorted(glob.glob(f"{sys.argv[1]}/.comide/sessions/*%2F{sys.argv[2]}/*.json"))
+print(json.load(open(files[-1])).get("ended", "(not kept)") if files else "(no record)")
+EOF
+}
+# The same through a conversation of several requests: each new value of "ended" as it is
+# written, a line each, until the file OUT.stop is there (or for a minute).
+ended_all() { # ended_all NAME OUT
+  python3 - "$tmp/home" "$1" "$2" <<'EOF'
+import glob, json, os, sys, time
+home, name, out = sys.argv[1:]
+seen, t0 = [], time.time()
+while time.time() - t0 < 60:
+    last = os.path.exists(out + ".stop")
+    for f in glob.glob(f"{home}/.comide/sessions/*%2F{name}/*.json"):
+        try:
+            now = json.load(open(f)).get("ended", "(not kept)")
+        except (OSError, ValueError):
+            continue
+        if not seen or seen[-1] != now:
+            seen.append(now)
+            open(out, "a").write(now + "\n")
+    if last:
+        break
+    time.sleep(0.05)
+EOF
+}
 
 almide=${ALMIDE:-almide}
 say "== almide test"
@@ -350,6 +381,90 @@ lost lost-empty
 has "a request that ends with nothing run says so" "nothing was run in this request" "$tmp/lost-empty.out"
 if grep -q "(done)" "$tmp/lost-empty.out"; then bad "and is not called done"; else say "ok: and is not called done"; fi
 
+say "== a reply that is not one does not end the request"
+# The arguments of a tool on their own, as a model leaves them that falls back on a call
+# syntax of its own: asked again, told how a call is written, and the work goes on
+# ("bare-once"); three in a row, each different, end the request with the reason
+# ("bare-thrice"). Each request has a project and a stand-in ("NAME-fake") of its own.
+mkdir -p "$tmp/home"
+went() { # went NAME [OPTION...]: the replies of NAME, and one request asked of them
+  name=$1; shift
+  mkdir -p "$tmp/$name-fake" "$tmp/$name"
+  python3 - "$tmp/$name-fake" "$name" <<'EOF'
+import json, sys
+def say(commands, done=False, analysis="a"):
+    return json.dumps({"analysis": analysis, "plan": "p", "commands": commands, "task_complete": done})
+def bare(**args):
+    return "<longcat_tool_call>edit\n" + json.dumps(args) + "\n</longcat_tool_call>"
+def run(command):
+    return say([{"command": command}])
+made = [say([], True, "Made it."), say([], True, "Yes.")]
+replies = {
+    "bare-once": [run("echo one > one.txt"), bare(path="a", old="b", new="c"), run("echo two > two.txt")] + made,
+    "bare-thrice": [bare(path="a", content="b"), bare(path="a", old="b", new="c"), bare(path="z"), run("echo four > four.txt")] + made,
+    "empty-once": [run("echo one > one.txt"), say([], analysis=""), run("echo two > two.txt")] + made,
+    "empty-sure": [run("echo one > one.txt"), say([], True, "Made one.txt."), say([], analysis=""), run("echo four > four.txt")] + made,
+    "one-step": [run("echo one > one.txt")] + made,
+    "circles": [run("echo same")] * 7 + made,
+}[sys.argv[2]]
+for i, r in enumerate(replies, 1):
+    json.dump({"content": r}, open(f"{sys.argv[1]}/reply-{i}.json", "w"))
+EOF
+  HOME="$tmp/home" LOCAL_BASE_URL=http://127.0.0.1:9/v1 LOCAL_API_KEY=none COMIDE_FAKE="$tmp/$name-fake" ./comide -p "make the file" --yes --loop written --model local:stand-in --root "$tmp/$name" "$@" > "$tmp/$name.stdout" 2> "$tmp/$name.stderr"
+  cat "$tmp/$name.stdout" "$tmp/$name.stderr" > "$tmp/$name.out"
+}
+last_sent() { # last_sent NAME N: the last thing said to the model in call N
+  python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["messages"][-1]["content"])' "$tmp/$1-fake/request-$2.json" 2>&1
+}
+calls() { # calls NAME: how many times the model was called
+  ls "$tmp/$1-fake" | grep -c '^request-'
+}
+not_done() { # not_done WHAT NAME
+  if grep -q "(done)" "$tmp/$2.out"; then bad "$1"; else say "ok: $1"; fi
+}
+went bare-once
+same "after a reply that is a tool's arguments alone, the work goes on" "two" "$(cat "$tmp/bare-once/two.txt" 2>/dev/null)"
+not_done "and is not called done" bare-once
+last_sent bare-once 3 > "$tmp/bare-once.sent"
+has "the model is told nothing was run" "Nothing was run" "$tmp/bare-once.sent"
+has "and how a tool is called" '"commands": {"tool": "NAME", "args": {...}}' "$tmp/bare-once.sent"
+went bare-thrice
+same "three such replies in a row, each different, are the last" "3" "$(calls bare-thrice)"
+has "why it stopped is said, and that the person can go on" "3 replies in a row could not be read.*say how to continue" "$tmp/bare-thrice.out"
+not_done "and it is not called done" bare-thrice
+if [ -e "$tmp/bare-thrice/a" ]; then bad "nothing such a reply holds is carried out"; else say "ok: nothing such a reply holds is carried out"; fi
+
+# A reply with nothing in it: in the middle of the work it is asked for again; after the
+# question whether it is done, the answer given before the question stands.
+went empty-once
+same "after an empty reply in the middle of the work, the work goes on" "two" "$(cat "$tmp/empty-once/two.txt" 2>/dev/null)"
+not_done "and is not called done" empty-once
+last_sent empty-once 3 > "$tmp/empty-once.sent"
+has "the model is asked for commands or an answer" 'If work is left, give the next "commands"' "$tmp/empty-once.sent"
+went empty-sure
+same "an empty reply to the question whether it is done leaves the answer given before it" "Made one.txt." "$(cat "$tmp/empty-sure.stdout")"
+same "and the model is not asked again" "3" "$(calls empty-sure)"
+
+say "== the record says why the last request ended"
+same "an answer" "answer" "$(ended bare-once)"
+same "replies that could not be read" "unreadable" "$(ended bare-thrice)"
+went one-step --max-steps 1
+same "the step limit" "step_limit" "$(ended one-step)"
+went circles
+same "the same command over and over" "repeating" "$(ended circles)"
+# A provider that refuses, with an error that is not tried again. What it said is shown,
+# and is not in the record: such a text can hold part of a key.
+mkdir -p "$tmp/refused" "$tmp/refused-fake"
+printf '{"status": 400, "error": "no such model, key sk-stand-in"}\n' > "$tmp/refused-fake/reply-1.json"
+port_refused=${REFUSED_PORT:-18939}
+python3 "$here/ci/fake-model.py" "$port_refused" "$tmp/refused-fake" & refused=$!
+python3 -c 'import time; time.sleep(0.7)'
+HOME="$tmp/home" LOCAL_BASE_URL="http://127.0.0.1:$port_refused/v1" LOCAL_API_KEY=none ./comide -p "make the file" --yes --loop written --model local:stand-in --root "$tmp/refused" > "$tmp/refused.out" 2>&1
+kill "$refused" 2> /dev/null || true
+has "a provider's refusal is shown" "the model could not be reached: .*sk-stand-in" "$tmp/refused.out"
+same "a model that could not be reached" "model_error" "$(ended refused)"
+same "and what the provider said is not in the record" "" "$(grep -rl "sk-stand-in" "$tmp/home/.comide/sessions" 2>/dev/null)"
+
 say "== the conversation's tools, written as commands"
 # A tool beside a terminal command in one reply; a tool that is not one; then, in plan
 # mode, a terminal command and a tool that changes things, both held. A question is
@@ -559,8 +674,10 @@ r = [say([{"command": "echo one; sleep 30; echo never", "wait_s": 40}, {"command
 for i, x in enumerate(r, 1):
     json.dump(x, open(f"{sys.argv[1]}/reply-{i}.json", "w"))
 EOF
+ended_all pt4 "$tmp/pt4.ended" & ended4=$!
 ( cd "$tmp/pt4" && HOME="$tmp/home" LOCAL_BASE_URL=http://127.0.0.1:9/v1 LOCAL_API_KEY=none COMIDE_SEARXNG_URL=http://127.0.0.1:9 COMIDE_FAKE="$tmp/fake4" \
     python3 "$here/ci/pty-drive.py" 16 'go@2,\r@2.5,other way@4,\x1b@5.5,\x1b@8.5,\x03@13,\x03@13.4' -- "$here/comide" --yes --model local:stand-in > "$tmp/pt4.raw" 2>&1 )
+: > "$tmp/pt4.ended.stop"; wait "$ended4"
 python3 - "$tmp/fake4" "$tmp/pt4.raw" > "$tmp/pt4.out" <<'EOF'
 import json, re, sys
 users = lambda n: [m["content"] for m in json.load(open(f"{sys.argv[1]}/request-{n}.json"))["messages"] if m["role"] == "user"]
@@ -572,6 +689,7 @@ EOF
 has "Esc with something typed stops the request and sends it as the next one at once" "^sent True$" "$tmp/pt4.out"
 has "and says so; the command it stopped did not go on" "^said True$" "$tmp/pt4.out"
 has "Esc with nothing typed stops the command only, and sends nothing" "^plain True$" "$tmp/pt4.out"
+same "the record says the first request was interrupted, and the next answered" "interrupted answer" "$(tr '\n' ' ' < "$tmp/pt4.ended" | sed 's/ $//')"
 
 # A question put to the person is not answered by what they were typing. The request, and
 # then "1" and Enter, arrive together, before the question "Run this command?" is up: on
@@ -640,15 +758,18 @@ python3 - "$tmp/fake8" <<'EOF'
 import json, sys
 r = [{"content": "", "tool_calls": [{"name": "shell", "arguments": {"command": "echo one; sleep 5; echo two"}}]},
      {"content": "", "tool_calls": [{"name": "shell", "arguments": {"command": "echo three; sleep 30; echo four"}}]},
-     {"content": "Turned."}, {"content": "Turned."}]
+     # Late, so that the record of the request before it can be read (ended_all).
+     {"content": "Turned.", "delay": 1.5}, {"content": "Turned."}]
 for i, x in enumerate(r, 1):
     json.dump(x, open(f"{sys.argv[1]}/reply-{i}.json", "w"))
 EOF
 port8=${FAKE_PORT:-18937}
 python3 "$here/ci/fake-model.py" "$port8" "$tmp/fake8" & fake8=$!
 python3 -c 'import time; time.sleep(0.7)'
+ended_all pt8 "$tmp/pt8.ended" & ended8=$!
 ( cd "$tmp/pt8" && HOME="$tmp/home" LOCAL_BASE_URL="http://127.0.0.1:$port8/v1" LOCAL_API_KEY=none COMIDE_SEARXNG_URL=http://127.0.0.1:9 \
     python3 "$here/ci/pty-drive.py" 20 'go@2,\r@2.5,use tabs@4.5,\r@5.2,other way@10,\x1b@11,\x03@17,\x03@17.4' -- "$here/comide" --yes --loop tools --model local:stand-in > "$tmp/pt8.raw" 2>&1 )
+: > "$tmp/pt8.ended.stop"; wait "$ended8"
 kill "$fake8" 2> /dev/null || true
 python3 - "$tmp/fake8" > "$tmp/pt8.out" <<'EOF'
 import json, sys
@@ -659,6 +780,7 @@ print("stopped", msgs(3)[-1]["content"] == "other way" and "The user stopped thi
 EOF
 has "with --loop tools, what is typed while a tool runs is told with its result" "^told True$" "$tmp/pt8.out"
 has "and Esc with something typed stops the tool and sends it" "^stopped True$" "$tmp/pt8.out"
+same "and the record says one was interrupted, and the next answered" "interrupted answer" "$(tr '\n' ' ' < "$tmp/pt8.ended" | sed 's/ $//')"
 
 # `!command` is the person's own: run without a question, shown, and given to the model
 # with the next request. `@` and Tab complete a file's name, and the request says which

@@ -6,11 +6,13 @@
 An OpenAI-shaped chat-completions endpoint on 127.0.0.1:PORT. Call N writes what it was
 sent to DIR/request-N.json (with the Authorization header it came with, as "authorization")
 and answers with DIR/reply-N.json ({"content": ..., "reasoning": ...}) as a stream, a
-chunk at a time.
+chunk at a time. A reply with "status" is sent as that HTTP error, with "error" as its
+text; one with "delay" is sent that many seconds late.
 """
 import http.server
 import json
 import sys
+import time
 
 port, directory = int(sys.argv[1]), sys.argv[2]
 count = 0
@@ -29,6 +31,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_response(500)
             self.end_headers()
             self.wfile.write(b'{"error": "the stand-in has no such reply"}')
+            return
+        time.sleep(reply.get("delay", 0))
+        if "status" in reply:
+            self.send_response(reply["status"])
+            self.end_headers()
+            self.wfile.write(json.dumps({"error": {"message": reply.get("error", "")}}).encode())
             return
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")

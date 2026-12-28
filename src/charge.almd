@@ -1,6 +1,7 @@
 // What the model is told, and what the loop decides. All of it pure, so all of it tested.
 
 import self.exchange
+import self.said
 
 fn system_prompt(root: String) -> String = """
 You are an AI assistant solving a task in a Linux terminal. You start in ${root}.
@@ -61,8 +62,14 @@ Important notes:
 // again, which was proper JSON already, five times running. Told to go on past the
 // closing brace, it stopped there five times more. Asked for the texts first and the
 // object last, it wrote them (twice in two, the same conversation sent again).
+//
+// An object with none of the reply's fields (said.NO_FIELDS) is said so, with the shape a
+// call is written in where there are tools to call.
 fn unread_note(reason: String) -> String =
-  match string.index_of(reason, "that is not written after the object: ") {
+  if reason == said.NO_FIELDS_TOOLS then no_fields_note("If it was meant as a tool's arguments, name the tool and write the call inside \"commands\": {\"tool\": \"NAME\", \"args\": {...}}. A terminal command goes there too: {\"command\": \"...\"}. Use no other syntax for a call. ")
+  else if reason == EMPTY_REASON then "Your previous response had nothing in it to run and no \"analysis\", so there was nothing to do and nothing to show the user. Its JSON was right. If work is left, give the next \"commands\". If the work is finished, write the answer for the user in \"analysis\" and include \"task_complete\": true."
+  else if reason == said.NO_FIELDS then no_fields_note("What is to be run goes inside \"commands\": {\"command\": \"...\"}. ")
+  else match string.index_of(reason, "that is not written after the object: ") {
     some(i) => {
       let names = list.map(string.split(string.drop(reason, i + 38), ", "), (n) => string.trim(string.replace(n, "@body:", "")))
       "Previous response ended at the object's closing brace: " + reason + ". None of its commands were run. Its JSON was right. This time write the text first and the object last: begin the reply with\n"
@@ -71,6 +78,32 @@ fn unread_note(reason: String) -> String =
     },
     none => "Previous response had parsing errors: " + reason + ". None of its commands were run. Please fix these issues and provide a proper JSON response.",
   }
+
+// Why a reply that says nothing and runs nothing is asked for again (penned.or_empty). Its
+// JSON is right, so it is not told of an error in it: it would send the same again.
+let EMPTY_REASON = "it has no command, no answer, and does not say the task is complete"
+
+test "an empty reply is asked for commands or an answer, and not told its JSON was wrong" {
+  let note = unread_note(EMPTY_REASON)
+  assert(string.contains(note, "Its JSON was right"))
+  assert(string.contains(note, "\"task_complete\": true"))
+  assert(not string.contains(note, "parsing errors"))
+}
+
+fn no_fields_note(how: String) -> String =
+  "Nothing was run: " + said.NO_FIELDS + " in your previous response, so it could not be read as a reply. " + how
+    + "Respond again with one JSON object that has \"analysis\", \"plan\" and \"commands\", and \"task_complete\": true if the work is finished."
+
+test "a reply with none of the fields is told what was missing, and of tools only where there are some" {
+  let with_tools = unread_note(said.NO_FIELDS_TOOLS)
+  let without = unread_note(said.NO_FIELDS)
+  for note in [with_tools, without] {
+    assert(string.contains(note, "Nothing was run"))
+    assert(string.contains(note, "none of \"analysis\", \"plan\", \"commands\" and \"task_complete\""))
+  }
+  assert(string.contains(with_tools, "{\"tool\": \"NAME\", \"args\": {...}}"))
+  assert(not string.contains(without, "\"tool\""))
+}
 
 test "a reply that named a text and stopped is asked for the text first, by its name" {
   let note = unread_note("a command names a text that is not written after the object: @body:a, @body:b")

@@ -126,6 +126,18 @@ fn object_in(text: String) -> String? = match string.index_of(text, "{") {
   },
 }
 
+// An object with none of the reply's fields is not a reply. A model that falls back on a
+// tool-call syntax of its own leaves only the tool's arguments ({"path": ..., "old": ...,
+// "new": ...}) to be found in it; read as a reply with every field left out, that was an
+// empty last answer, and the request ended in the middle of its work.
+//
+// The reasons are fixed texts and do not name what came instead: asking again stops after
+// the same reason three times running (charge.after_unread), and the names would make
+// each one a different reason.
+let FIELDS = ["analysis", "plan", "commands", "task_complete"]
+let NO_FIELDS = "the JSON object has none of \"analysis\", \"plan\", \"commands\" and \"task_complete\""
+let NO_FIELDS_TOOLS = NO_FIELDS + "; a tool's arguments alone are not a reply"
+
 fn read(text: String) -> Result[Said, String] = read_with(text, false)
 
 // `tools`: whether an order may name a tool (the conversation) or not (an errand).
@@ -138,7 +150,8 @@ fn read_reply(text: String, tools: Bool, whole: Bool) -> Result[Said, String] = 
     none => err("there is no JSON object in the reply"),
     some(body) => match json.parse(body) {
       err(e) => err("the reply is not valid JSON: " + e),
-      ok(d) => {
+      ok(d) => if not list.any(FIELDS, (k) => option.is_some(value.get(d, k))) then err(if tools then NO_FIELDS_TOOLS else NO_FIELDS)
+      else {
         let orders = list.map(value.get_array(d, "commands") ?? [], (c) => order_of(c, parts.1))
         let empty = list.filter(orders, (o) => string.trim(o.command) == "" and o.job <= 0 and not (tools and o.tool != ""))
         let unnamed = list.fold(value.get_array(d, "commands") ?? [], [], (names, c) => names + missing(c, parts.1))
@@ -191,6 +204,23 @@ test "what cannot be read is an error, with the reason" {
   assert_eq(read("I will list the files now."), err("there is no JSON object in the reply"))
   assert(string.starts_with(match read("{\"analysis\": \"a\", \"commands\": [") { ok(_) => "", err(e) => e }, "there is no JSON object") or string.starts_with(match read("{\"analysis\": \"a\", \"commands\": [}") { ok(_) => "", err(e) => e }, "the reply is not valid JSON"))
   assert_eq(read("{\"commands\":[{\"wait_s\":5}]}"), err("a command has neither \"command\" nor \"job\""))
+}
+
+test "a tool's arguments alone are not a reply, whatever they are, and the reason is one" {
+  let edit = "<longcat_tool_call>edit\n{\"path\": \"a\", \"old\": \"b\", \"new\": \"c\"}\n</longcat_tool_call>"
+  for text in [edit, "{\"path\": \"a\", \"content\": \"b\"}", "{\"path\": \"a\"}"] {
+    assert_eq(read_reply(text, true, true), err(NO_FIELDS_TOOLS))
+    assert_eq(read_reply(text, false, true), err(NO_FIELDS))
+  }
+  assert(NO_FIELDS != NO_FIELDS_TOOLS)
+}
+
+test "one field is enough for a reply, and a reply in tags of the model's own is read" {
+  let answer = read_reply("{\"analysis\": \"x\"}", true, true) ?? Said { analysis: "", plan: "", orders: [], complete: true }
+  assert_eq(answer.analysis, "x")
+  assert(not answer.complete)
+  let tagged = read_reply("<longcat_tool_call>\n{\"analysis\": \"a\", \"plan\": \"p\", \"commands\": [{\"command\": \"ls\"}]}\n</longcat_tool_call>", true, true) ?? Said { analysis: "", plan: "", orders: [], complete: true }
+  assert_eq(list.map(tagged.orders, (o) => shown(o)), ["$ ls"])
 }
 
 test "a long text is written after the object and named where it is meant" {

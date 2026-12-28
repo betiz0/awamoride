@@ -29,7 +29,17 @@ fn with_terminal(o: Options, tui: Bool, u: ui.Ui) -> Options = { ...o, tui: tui,
 // `last_in` is the input tokens the provider counted on the last call, the size of the
 // conversation as it stands: kept, so a conversation that is already too long gets its
 // hand-over note before the next request's first call and not after it has failed.
-type Session = { messages: List[Value], cost: Float, allow_shell: Bool, steps: Int, check: String, goal: String = "", plan: Bool = false, last_in: Int = 0 }
+// `ended` is why the last request sent to the model ended, one of the words below, "" when
+// none has: a request that stopped short can be told from one that was answered, without
+// reading the conversation. Never a provider's own words, which can hold part of a key.
+type Session = { messages: List[Value], cost: Float, allow_shell: Bool, steps: Int, check: String, goal: String = "", plan: Bool = false, last_in: Int = 0, ended: String = "" }
+
+let ENDED_ANSWER = "answer"             // the model gave its last answer
+let ENDED_STEP_LIMIT = "step_limit"     // --max-steps was reached
+let ENDED_MODEL_ERROR = "model_error"   // the model could not be reached
+let ENDED_INTERRUPTED = "interrupted"   // the person stopped it
+let ENDED_UNREADABLE = "unreadable"     // reply after reply could not be read
+let ENDED_REPEATING = "repeating"       // the same calls kept coming back
 
 // `read_line` answers `String?`: the loop has to tell an empty line (a person
 // pressing return, `some("")`) from the end of input (`none`).

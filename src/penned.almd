@@ -423,6 +423,29 @@ fn nothing_run(acted: Bool, unread: Bool, blank: Bool) -> String =
   else "nothing was run in this request" + (if unread then ": a reply of the model could not be read" else ": the model gave no answer and no command")
     + (if blank then ". Send the request again." else ".")
 
+// A reply that was read, and holds nothing: no order, no answer, and not a word that the
+// task is complete. It is not the last answer, and is treated as one that could not be
+// read, so it is asked for again under the same limits. A plan alone is empty too: the
+// person is never shown it. `answered`: the model has given its answer already and was
+// asked whether it is sure; then that answer stands, and nothing more is asked.
+fn or_empty(reply: Result[said.Said, String], answered: Bool) -> Result[said.Said, String] = match reply {
+  err(e) => err(e),
+  ok(w) => if list.is_empty(w.orders) and not w.complete and string.trim(w.analysis) == "" and not answered then err(charge.EMPTY_REASON) else ok(w),
+}
+
+test "a reply that holds nothing is not an answer, unless the answer was given before it" {
+  let empty = said.Said { analysis: " ", plan: "", orders: [], complete: false }
+  let planned = { ...empty, plan: "look around" }
+  let complete = { ...empty, complete: true }
+  let running = { ...empty, orders: [said.Order { command: "ls", job: 0, wait_s: 0, stop: false }] }
+  assert_eq(or_empty(ok(empty), false), err(charge.EMPTY_REASON))
+  assert_eq(or_empty(ok(planned), false), err(charge.EMPTY_REASON))
+  assert_eq(or_empty(ok(complete), false), ok(complete))
+  assert_eq(or_empty(ok(empty), true), ok(empty))
+  assert_eq(or_empty(ok(running), false), ok(running))
+  assert_eq(or_empty(err("x"), true), err("x"))
+}
+
 effect fn turn(opts: options.Options, setup0: toolkit.Setup, s: options.Session, user: String) -> options.Session = {
   // Plan mode is the session's, and can be switched while it runs; --read-only is the run's.
   let setup = if s.plan then { ...setup0, frozen: "plan" } else if opts.read_only then { ...setup0, frozen: "look" } else setup0
@@ -457,6 +480,8 @@ effect fn turn(opts: options.Options, setup0: toolkit.Setup, s: options.Session,
     var first_said = ""
     var acted = false
     var done = false
+    // Why the request ended (options.almd), set wherever `done` is.
+    var ended = ""
     var work = watch.fresh(s.check)
     var check_rounds = 0
     var sigs: List[String] = []
@@ -490,14 +515,17 @@ effect fn turn(opts: options.Options, setup0: toolkit.Setup, s: options.Session,
       messages = with_told(messages, waiting.told(opts)!)
       if opts.max_steps > 0 and steps >= opts.max_steps then {
         options.show(opts, "\n" + ui.note_line(u, "stopped after " + int.to_string(steps) + " steps without a final answer; say how to continue"))!
+        ended = options.ENDED_STEP_LIMIT
         done = true
       } else match heard(opts, setup.scratch, s.steps + steps + 1, messages, 0) {
         err(e) => {
           options.show(opts, "\n" + ui.result_line(u, "the model could not be reached: " + string.take(e, 300), true))!
+          ended = options.ENDED_MODEL_ERROR
           done = true
         },
         ok(none) => {
           options.show(opts, ui.result_line(u, "Interrupted · what should comide do instead?", true))!
+          ended = options.ENDED_INTERRUPTED
           done = true
         },
         ok(some(r)) => {
@@ -509,7 +537,7 @@ effect fn turn(opts: options.Options, setup0: toolkit.Setup, s: options.Session,
           last_in = r.input
           list.push(messages, exchange.assistant_message(r, []))
           turn.record_cost(s.cost + cost)!
-          match said.read_reply(r.content, true, r.finish != "length") {
+          match or_empty(said.read_reply(r.content, true, r.finish != "length"), asked and string.trim(first_said) != "") {
             err(reason) => {
               let (now, what) = charge.after_unread(unread, r.content, reason, r.finish == "length")
               unread = now
@@ -518,6 +546,7 @@ effect fn turn(opts: options.Options, setup0: toolkit.Setup, s: options.Session,
                 GiveUp(why) => {
                   options.show(opts, "\n" + ui.result_line(u, why + " (" + reason + "); say how to continue", true))!
                   blank = true
+                  ended = options.ENDED_UNREADABLE
                   done = true
                 },
                 Again(note) => {
@@ -557,6 +586,7 @@ effect fn turn(opts: options.Options, setup0: toolkit.Setup, s: options.Session,
               // ends here, with what was run on record, and what they typed is the next one.
               if waiting.stopping(opts)! then {
                 list.push(messages, exchange.message("user", ran.seen + "\n\n[The user stopped the request here to say something else.]"))
+                ended = options.ENDED_INTERRUPTED
                 done = true
               } else match next {
                 Work => {
@@ -566,11 +596,13 @@ effect fn turn(opts: options.Options, setup0: toolkit.Setup, s: options.Session,
                     let last_word = if asked and string.trim(w.analysis) == "" then first_said else w.analysis
                     answer(opts, last_word, acted)!
                     blank = string.trim(last_word) == ""
+                    ended = options.ENDED_ANSWER
                     done = true
                   } else if watch.repeating(sigs) then {
                     if loop_warned then {
                       options.show(opts, "\n" + ui.note_line(u, "stopped: the same calls kept coming back; say how to continue"))!
                       list.push(messages, exchange.message("user", ran.seen))
+                      ended = options.ENDED_REPEATING
                       done = true
                     } else {
                       options.show(opts, "\n" + ui.note_line(u, "the same calls three times over; comide asks the model to step back"))!
@@ -635,6 +667,7 @@ effect fn turn(opts: options.Options, setup0: toolkit.Setup, s: options.Session,
                     let last_word = if asked and not had_orders and string.trim(first_said) != "" and (not asked_lost or string.trim(w.analysis) == "") then first_said else w.analysis
                     answer(opts, last_word, acted)!
                     blank = string.trim(last_word) == ""
+                    ended = options.ENDED_ANSWER
                     done = true
                   } else {
                     first_said = ""
@@ -656,7 +689,7 @@ effect fn turn(opts: options.Options, setup0: toolkit.Setup, s: options.Session,
     if nothing != "" then options.show(opts, "\n" + (if blank then ui.result_line(u, nothing, true) else "  " + ui.yellow(u, nothing)))! else ()
     if steps > 0 then options.show(opts, "\n" + ui.footer(u, steps, tin, tcached, tout, convo.usd(cost), convo.usd(s.cost + cost)))!
     { ...s, messages: messages, cost: s.cost + cost, allow_shell: allow, steps: s.steps + steps, check: work.check,
-      goal: if aim_met then "" else s.goal, last_in: last_in }
+      goal: if aim_met then "" else s.goal, last_in: last_in, ended: ended }
   }
 }
 

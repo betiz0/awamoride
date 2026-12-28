@@ -43,6 +43,7 @@ fn document(root: String, model: String, id: String, now_ms: Int, s: options.Ses
   ("check", value.string(s.check)),
   ("goal", value.string(s.goal)),
   ("last_in", value.int(s.last_in)),
+  ("ended", value.string(s.ended)),
   ("messages", value.array(s.messages)),
 ])
 
@@ -60,7 +61,7 @@ fn kept_of(file: String, doc: Value) -> Kept = Kept {
   title: value.get_string(doc, "title") ?? "",
   session: options.Session { messages: value.get_array(doc, "messages") ?? [], cost: value.get_float(doc, "cost") ?? 0.0, allow_shell: false,
     steps: value.get_int(doc, "steps") ?? 0, check: value.get_string(doc, "check") ?? "", goal: value.get_string(doc, "goal") ?? "",
-    last_in: value.get_int(doc, "last_in") ?? 0 },
+    last_in: value.get_int(doc, "last_in") ?? 0, ended: value.get_string(doc, "ended") ?? "" },
 }
 
 // The conversation to go on with: the kept messages under a system prompt written now.
@@ -138,6 +139,18 @@ test "what is kept comes back, except the permission to run commands" {
   assert_eq(back.session.check, "make test")
   assert_eq(back.session.goal, "ship v2")
   assert(not back.session.allow_shell)
+}
+
+test "why the last request ended is kept, and a record from before it was kept is read" {
+  let s = options.Session { messages: [msg("user", "fix a.py")], cost: 0.25, allow_shell: false, steps: 3, check: "", goal: "" }
+  for why in [options.ENDED_ANSWER, options.ENDED_STEP_LIMIT, options.ENDED_MODEL_ERROR, options.ENDED_INTERRUPTED, options.ENDED_UNREADABLE, options.ENDED_REPEATING] {
+    let back = kept_of("/f.json", json.parse(json.stringify(document("/w/p", "m:x", "1700", 99, { ...s, ended: why }))) ?? value.null())
+    assert_eq(back.session.ended, why)
+  }
+  let old = kept_of("/f.json", json.parse("{\"version\":1,\"id\":\"1700\",\"steps\":3,\"messages\":[{\"role\":\"user\",\"content\":\"fix a.py\"}]}") ?? value.null())
+  assert_eq(old.session.ended, "")
+  assert_eq(old.session.steps, 3)
+  assert_eq(list.len(old.session.messages), 1)
 }
 
 test "a session taken up again gets the system prompt of now" {
