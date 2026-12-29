@@ -8,6 +8,9 @@ import sys
 import tempfile
 import unicodedata
 
+# A body of 30 short lines, for cases that need more lines than the box shows.
+THIRTY_LINES = "\n".join(f"line{i:02}" for i in range(30))
+
 
 class Screen:
     def __init__(self, width, height):
@@ -120,7 +123,7 @@ def narrow():
 
 
 def resized(immediate):
-    entry = "\n".join(f"line{i:02}" for i in range(30))
+    entry = THIRTY_LINES
     up, down = "\033[A", "\033[B"
     keys = "RESIZE=35x20@2,\x04@2.4" if immediate else (
         "d@1.5,RESIZE=35x20@2," + (up * 4 + down * 4) * 2 + "\x15\x04@2.4")
@@ -149,6 +152,62 @@ def resized(immediate):
             assert f"line{line:02}" in screen.rows[screen.y]
     screen.feed(frames[-1])
     assert [r for r in screen.history + screen.rows if r.strip()] == baseline
+
+
+def centered():
+    # A body longer than the box: the window centers the cursor, so the lines below it
+    # stay visible instead of pinning the cursor to the bottom edge.
+    entry = THIRTY_LINES
+    keys = "\033[A" * 11 + "@1.5"
+    data = capture("80x20", [entry], keys)
+    screen = Screen(80, 20)
+    frames = data.split("\x1b[?7h")
+    assert len(frames) == 13, repr(data[-200:])
+    for frame in frames[:-1]:
+        screen.feed(frame + "\x1b[?7h")
+    rows = [r.rstrip() for r in screen.rows]
+    box = [r for r in rows if r.strip().startswith("│")]
+    assert len(box) == 18, rows
+    assert rows[0].startswith("╭") and rows[19].startswith("╰"), rows
+    assert "line11" in box[0] and "line28" in box[17], box
+    assert "line19" in rows[screen.y], rows[screen.y]
+    assert "line20" in rows[screen.y + 1] and "line28" in rows[screen.y + 9], rows
+
+
+def resized_center():
+    # The window keeps the cursor centered across a height change: after each redraw the
+    # box is drawn once, the cursor is still on its line, the lines below it show, and the
+    # conversation log above keeps its order.
+    entry = THIRTY_LINES
+    up, left = "\033[A", "\033[D"
+    keys = ",".join([up * 11 + "@1.5", "RESIZE=80x20@2", left + "@2.4",
+                     "RESIZE=80x24@3", left + "@3.4"])
+    screen = Screen(80, 24)
+    log = [f"conversation {i}" for i in range(10)]
+    screen.feed("\r\n".join(log) + "\r\n")
+    data = capture("80x24", [entry], keys)
+    chunks = data.split("\x00RESIZE\x00")
+    assert len(chunks) == 3, repr(data[-200:])
+    # Each chunk is the output before the next resize. The first holds the initial
+    # draw and the eleven cursor moves. Each later chunk holds the one redraw that the
+    # left key asked for. The frame count catches a redraw that never came; the history
+    # check catches an old frame that stayed above the box.
+    for i, chunk in enumerate(chunks):
+        if i == 1:
+            screen.resize(80, 20)
+        elif i == 2:
+            screen.resize(80, 24)
+        frames = chunk.split("\x1b[?7h")
+        assert len(frames) == (13 if i == 0 else 2), repr(chunk)
+        for frame in frames[:-1]:
+            screen.feed(frame + "\x1b[?7h")
+        assert not any(r.startswith(("╭", "│", "╰")) for r in screen.history), screen.history
+        rows = screen.history + screen.rows
+        assert rows[:len(log)] == log, rows
+        assert sum(r.startswith("╭") for r in screen.rows) == 1, rows
+        assert sum(r.startswith("╰") for r in screen.rows) == 1, rows
+        assert "line19" in screen.rows[screen.y], screen.rows[screen.y]
+        assert "line20" in screen.rows[screen.y + 1], screen.rows[screen.y + 1]
 
 
 def resize_case(lines, initial, steps):
@@ -207,6 +266,8 @@ if __name__ == "__main__":
     narrow()
     resized(False)
     resized(True)
+    centered()
+    resized_center()
     for redraw in (True, False):
         resize_case(12, (80, 24), [(35, 20, False), (80, 24, redraw)])
     for lines in (1, 5):

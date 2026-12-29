@@ -40,7 +40,7 @@ fn frame(u: ui.Ui, height: Int, e: Ed, placeholder: String, status: String, comm
   let w = if border then u.width - 6 else u.width
   let lay = textbox.layout(e, w)
   let room = if border then height - 2 else height
-  let start = int.max(0, lay.row - room + 1)
+  let start = int.min(int.max(lay.row - (room - 1) / 2, 0), int.max(0, list.len(lay.rows) - room))
   var lines: List[String] = []
   if border then list.push(lines, ui.dim(u, "╭" + string.repeat("─", u.width - 2) + "╮"))
   var i = start
@@ -129,7 +129,7 @@ effect fn prompt(u: ui.Ui, history: List[String], placeholder: String, status: S
   // Only while the box is read: a program run in a turn must not be left with keys told
   // in a way it does not know.
   term.keys_on()!
-  var position = redrawn(u, (0, 0, 0, 0), b, term.none_key(), placeholder, status, commands)!
+  var position = redrawn(u, (0, 0, 0), b, term.none_key(), placeholder, status, commands)!
   while option.is_none(result) {
     let k = term.read_key()!
     if k.kind == "ctrl" and k.text == "v" then {
@@ -215,12 +215,18 @@ effect fn file_completed(root: String, e: textbox.Ed, prefix: String) -> (textbo
   }
 }
 
-// ED from the top left can push the screen into tmux history. Clear each
-// known row in place. After reflow never move up by an old cursor offset.
-type Position = (Int, Int, Int, Int)
+// What the last draw left on the screen: the width it used, the cursor's distance below
+// the frame's first line, and the number of rows it drew. The terminal height is not kept;
+// see `wipe` for why it is not needed.
+type Position = (Int, Int, Int)
 
+// Clear each row in place, so ED from the top left cannot push the screen into history.
+// When only the height changes, or the terminal grows wider, the cursor keeps its distance
+// from the frame's first line, so move up by `above` and clear `count` rows. When the width
+// shrinks the frame is reflowed, so the old offset is not trusted: clear `rows` rows from
+// the cursor down without moving up.
 fn wipe(position: Position, rows: Int, cols: Int) -> String = {
-  let (_, width, above, count) = position
+  let (width, above, count) = position
   if count == 0 then ""
   else {
     let lines = if cols < width then rows else count
@@ -232,7 +238,7 @@ fn wipe(position: Position, rows: Int, cols: Int) -> String = {
 
 // The box drawn again after a key that did not end the prompt. Ctrl+L clears the screen
 // first; an armed Ctrl+C says so in the status line.
-// The last draw owns (rows, columns, cursor offset, line count), independently of edits.
+// The last draw owns (width, cursor offset, line count), independently of edits.
 effect fn redrawn(u: ui.Ui, position: Position, b: Box, k: term.Key, placeholder: String, status: String, commands: List[Command]) -> Position = {
   let clear = k.kind == "ctrl" and k.text == "l"
   if clear then io.print("\u{1b}[2J\u{1b}[H")
@@ -241,7 +247,7 @@ effect fn redrawn(u: ui.Ui, position: Position, b: Box, k: term.Key, placeholder
   let f = frame(ui.Ui { color: u.color, width: int.min(160, width) }, height, b.ed, placeholder, shown_status, commands)
   let prefix = if clear then "" else wipe(position, height, width)
   io.print("\u{1b}[?7l" + paint(prefix, f) + "\u{1b}[?7h")
-  (height, width, f.line, list.len(f.lines))
+  (width, f.line, list.len(f.lines))
 }
 
 fn with_ed(b: Box, e: textbox.Ed) -> Box = Box { ed: e, history_at: b.history_at, draft: b.draft, armed: false }
