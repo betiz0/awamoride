@@ -573,6 +573,7 @@ same "the answer said before the tidying is shown, and then the last word" "Two 
 Tidied up. Two things found." "$(cat "$tmp/td.out")"
 
 say "== on a terminal: the input box takes the keys, and what runs is shown running"
+python3 "$here/ci/input-box.py" "$here/comide" && good "input box redraw" || bad "input box redraw"
 # In a pseudo-terminal (ci/pty-drive.py): two wide characters typed, one erased, sent;
 # the model's reply runs a command that takes two seconds. From the epoch 15 stdlib to
 # 0.7.1 the terminal was never taken over and none of this was checked: no box, and a

@@ -77,12 +77,43 @@ effect fn leave_raw(saved: String) -> Unit = {
   ()
 }
 
-// (rows, columns); 24 x 80 when the terminal will not say.
-effect fn size() -> (Int, Int) = {
-  let (code, out) = stty(["size"])!
+let DEFAULT_ROWS = 24
+let DEFAULT_COLS = 80
+
+fn parsed_size(out: String, partial: Bool) -> (Int, Int) = {
   let parts = string.split(out, " ")
-  if code != 0 or list.len(parts) != 2 then (24, 80)
-  else (int.parse(list.get(parts, 0) ?? "") ?? 24, int.parse(list.get(parts, 1) ?? "") ?? 80)
+  if not partial and list.len(parts) != 2 then (DEFAULT_ROWS, DEFAULT_COLS)
+  else (int.parse(list.get(parts, 0) ?? "") ?? DEFAULT_ROWS,
+        int.parse(list.get(parts, 1) ?? "") ?? DEFAULT_COLS)
+}
+
+effect fn size_output() -> String = {
+  let (code, out) = stty(["size"])!
+  if code == 0 then out else ""
+}
+
+effect fn size() -> (Int, Int) = parsed_size(size_output()!, false)
+
+// Only the prompt needs positive dimensions even when stty reports zero.
+effect fn input_size() -> (Int, Int) = dimensions(size_output()!)
+
+fn dimensions(out: String) -> (Int, Int) = {
+  let (rows, cols) = parsed_size(out, true)
+  (if rows > 0 then rows else DEFAULT_ROWS, if cols > 0 then cols else DEFAULT_COLS)
+}
+
+test "terminal size preserves zero and requires two fields" {
+  assert_eq(parsed_size("0 0", false), (0, 0))
+  assert_eq(parsed_size("20", false), (24, 80))
+  assert_eq(parsed_size("20 35 40", false), (24, 80))
+}
+
+test "terminal dimensions fall back independently" {
+  assert_eq(dimensions("20 35"), (20, 35))
+  assert_eq(dimensions("20"), (20, 80))
+  assert_eq(dimensions("? 35"), (24, 35))
+  assert_eq(dimensions("0 35"), (24, 35))
+  assert_eq(dimensions("20 0"), (20, 80))
 }
 
 // ---- keys -------------------------------------------------------------------------

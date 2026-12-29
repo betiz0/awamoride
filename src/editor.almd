@@ -35,37 +35,53 @@ type Frame = { lines: List[String], line: Int, col: Int }
 
 // The box, the status line and any command hints; `line` and `col` are where the
 // cursor goes, counted from the frame's first line.
-fn frame(u: ui.Ui, e: Ed, placeholder: String, status: String, commands: List[Command]) -> Frame = {
-  let w = int.max(10, u.width - 6)
+fn frame(u: ui.Ui, height: Int, e: Ed, placeholder: String, status: String, commands: List[Command]) -> Frame = {
+  let border = height >= 3 and u.width >= 8
+  let w = if border then u.width - 6 else u.width
   let lay = textbox.layout(e, w)
-  var lines = [ui.dim(u, "╭" + string.repeat("─", u.width - 2) + "╮")]
-  var i = 0
-  for r in lay.rows {
-    let lead = if i == 0 then ui.cyan(u, "❯") else " "
-    let shown = if list.is_empty(e.chars) and i == 0 then ui.dim(u, string.take(placeholder, w)) else r
-    let used = if list.is_empty(e.chars) and i == 0 then ui.columns(string.take(placeholder, w)) else ui.columns(r)
-    list.push(lines, ui.dim(u, "│") + " " + lead + " " + shown + string.repeat(" ", int.max(0, w - used)) + " " + ui.dim(u, "│"))
+  let room = if border then height - 2 else height
+  let start = int.max(0, lay.row - room + 1)
+  var lines: List[String] = []
+  if border then list.push(lines, ui.dim(u, "╭" + string.repeat("─", u.width - 2) + "╮"))
+  var i = start
+  for r in list.take(list.drop(lay.rows, start), room) {
+    let plain = if list.is_empty(e.chars) then ui.fit(textbox.single_line(placeholder), w) else r
+    let shown = if list.is_empty(e.chars) then ui.dim(u, plain) else plain
+    if border then {
+      let lead = if i == 0 then ui.cyan(u, "❯") else " "
+      list.push(lines, ui.dim(u, "│") + " " + lead + " " + shown + string.repeat(" ", w - ui.columns(plain)) + " " + ui.dim(u, "│"))
+    } else list.push(lines, shown)
     i = i + 1
   }
-  list.push(lines, ui.dim(u, "╰" + string.repeat("─", u.width - 2) + "╯"))
-  list.push(lines, "  " + ui.dim(u, ui.fit(status, u.width - 3)))
-  for c in list.take(matching(commands, textbox.text(e)), 8) {
-    list.push(lines, "  " + ui.cyan(u, string.pad_end(c.name, 14, " ")) + ui.dim(u, ui.fit(c.about, u.width - 18)))
+  if border then list.push(lines, ui.dim(u, "╰" + string.repeat("─", u.width - 2) + "╯"))
+  if border and list.len(lines) < height then {
+    list.push(lines, "  " + ui.dim(u, ui.fit(textbox.single_line(status), u.width - 3)))
+    let count = int.min(8, height - list.len(lines))
+    for c in list.take(matching(commands, textbox.text(e)), count) {
+      let name = ui.fit(textbox.single_line(c.name), u.width - 2)
+      let pad = int.max(0, 14 - ui.columns(name))
+      let left = u.width - 2 - ui.columns(name) - pad
+      let about = if left > 0 then string.repeat(" ", pad) + ui.dim(u, ui.fit(textbox.single_line(c.about), left)) else ""
+      list.push(lines, "  " + ui.cyan(u, name) + about)
+    }
   }
-  Frame { lines: lines, line: 1 + lay.row, col: 4 + lay.col }
+  Frame { lines: lines, line: lay.row - start + (if border then 1 else 0), col: lay.col + (if border then 4 else 0) }
 }
 
 // ---- drawing ---------------------------------------------------------------------------
 
 // Redraws a frame over the last one. `above` is how many lines the cursor sits below the
-// top of what was drawn last time; the new value is returned for the next redraw.
-effect fn draw(above: Int, f: Frame) -> Int = {
+// top of what was drawn last time.
+fn drawing(above: Int, f: Frame) -> String = {
   let back = if above > 0 then "\u{1b}[" + int.to_string(above) + "A" else ""
+  paint(back + "\r\u{1b}[J", f)
+}
+
+fn paint(prefix: String, f: Frame) -> String = {
   let up = list.len(f.lines) - 1 - f.line
-  io.print("\u{1b}[?25l" + back + "\r\u{1b}[J" + list.join(f.lines, "\n")
+  ("\u{1b}[?25l" + prefix + list.join(f.lines, "\n")
     + (if up > 0 then "\u{1b}[" + int.to_string(up) + "A" else "") + "\r"
     + (if f.col > 0 then "\u{1b}[" + int.to_string(f.col) + "C" else "") + "\u{1b}[?25h")
-  f.line
 }
 
 // Takes the frame off the screen, leaving the cursor where it began.
@@ -103,38 +119,41 @@ effect fn remember(path: String, s: String) -> Unit = {
 // "send" with the text, "leave" for Ctrl+D or a second Ctrl+C on an empty box.
 type Prompted = { kind: String, text: String }
 
-type Box = { ed: Ed, above: Int, history_at: Int, draft: String, armed: Bool }
+type Box = { ed: Ed, history_at: Int, draft: String, armed: Bool }
 
 // `initial` is what the box holds when it opens, "" for nothing.
 // `root` is the project, for Tab after `@` to complete a file's name; "" for none.
 effect fn prompt(u: ui.Ui, history: List[String], placeholder: String, status: String, commands: List[Command], initial: String, root: String) -> Prompted = {
-  var b = Box { ed: if initial == "" then textbox.empty() else textbox.of(initial), above: 0, history_at: list.len(history), draft: "", armed: false }
+  var b = Box { ed: if initial == "" then textbox.empty() else textbox.of(initial), history_at: list.len(history), draft: "", armed: false }
   var result: Prompted? = none
   // Only while the box is read: a program run in a turn must not be left with keys told
   // in a way it does not know.
   term.keys_on()!
-  b = Box { ed: b.ed, above: draw(0, frame(u, b.ed, placeholder, status, commands))!, history_at: b.history_at, draft: b.draft, armed: b.armed }
+  var position = redrawn(u, (0, 0, 0, 0), b, term.none_key(), placeholder, status, commands)!
   while option.is_none(result) {
     let k = term.read_key()!
     if k.kind == "ctrl" and k.text == "v" then {
       // Ctrl+V: an image on the clipboard becomes a file, named in the text with @.
       let file = pasted_image()!
-      b = redrawn(u, if file == "" then b else with_ed(b, textbox.insert(b.ed, "@" + file + " ")), k, placeholder,
+      if file != "" then { b = with_ed(b, textbox.insert(b.ed, "@" + file + " ")) }
+      position = redrawn(u, position, b, k, placeholder,
         if file == "" then "there is no image on the clipboard (text is pasted with the terminal's own paste)" else "pasted as " + file, commands)!
     }
     let named = if k.kind == "tab" and root != "" then mention(textbox.text(b.ed), b.ed.cursor == list.len(b.ed.chars)) else none
     if option.is_some(named) then {
       let (ed, said) = file_completed(root, b.ed, named ?? "")!
-      b = redrawn(u, with_ed(b, ed), k, placeholder, if said == "" then status else said, commands)!
+      b = with_ed(b, ed)
+      position = redrawn(u, position, b, k, placeholder, if said == "" then status else said, commands)!
     } else if k.kind != "none" and not (k.kind == "ctrl" and k.text == "v") then {
       let (next, done) = on_key(b, k, history, commands)
       match done {
         some(p) => {
-          erase(next.above)!
+          let (rows, cols) = term.input_size()!
+          io.print(wipe(position, rows, cols))
           if p.kind == "send" then println(echo(u, p.text))
           result = some(p)
         },
-        none => { b = redrawn(u, next, k, placeholder, status, commands)! },
+        none => { b = next; position = redrawn(u, position, b, k, placeholder, status, commands)! },
       }
     }
   }
@@ -196,16 +215,36 @@ effect fn file_completed(root: String, e: textbox.Ed, prefix: String) -> (textbo
   }
 }
 
+// ED from the top left can push the screen into tmux history. Clear each
+// known row in place. After reflow never move up by an old cursor offset.
+type Position = (Int, Int, Int, Int)
+
+fn wipe(position: Position, rows: Int, cols: Int) -> String = {
+  let (_, width, above, count) = position
+  if count == 0 then ""
+  else {
+    let lines = if cols < width then rows else count
+    let back = if cols >= width and above > 0 then "\u{1b}[" + int.to_string(above) + "A" else ""
+    // Downward movement can stop early at the bottom after a resize.
+    back + "\r\u{1b}7\u{1b}[K" + string.repeat("\u{1b}[B\u{1b}[K", lines - 1) + "\u{1b}8"
+  }
+}
+
 // The box drawn again after a key that did not end the prompt. Ctrl+L clears the screen
 // first; an armed Ctrl+C says so in the status line.
-effect fn redrawn(u: ui.Ui, b: Box, k: term.Key, placeholder: String, status: String, commands: List[Command]) -> Box = {
+// The last draw owns (rows, columns, cursor offset, line count), independently of edits.
+effect fn redrawn(u: ui.Ui, position: Position, b: Box, k: term.Key, placeholder: String, status: String, commands: List[Command]) -> Position = {
   let clear = k.kind == "ctrl" and k.text == "l"
   if clear then io.print("\u{1b}[2J\u{1b}[H")
   let shown_status = if b.armed then "press Ctrl+C again to leave" else status
-  Box { ed: b.ed, above: draw(if clear then 0 else b.above, frame(u, b.ed, placeholder, shown_status, commands))!, history_at: b.history_at, draft: b.draft, armed: b.armed }
+  let (height, width) = term.input_size()!
+  let f = frame(ui.Ui { color: u.color, width: int.min(160, width) }, height, b.ed, placeholder, shown_status, commands)
+  let prefix = if clear then "" else wipe(position, height, width)
+  io.print("\u{1b}[?7l" + paint(prefix, f) + "\u{1b}[?7h")
+  (height, width, f.line, list.len(f.lines))
 }
 
-fn with_ed(b: Box, e: textbox.Ed) -> Box = Box { ed: e, above: b.above, history_at: b.history_at, draft: b.draft, armed: false }
+fn with_ed(b: Box, e: textbox.Ed) -> Box = Box { ed: e, history_at: b.history_at, draft: b.draft, armed: false }
 
 // The keys that only edit the text, by the kind term.almd gives them, and the Ctrl
 // letters that do the same.
@@ -260,7 +299,7 @@ fn earlier(b: Box, history: List[String]) -> Box = match textbox.up(b.ed) {
   some(moved) => with_ed(b, moved),
   none => if b.history_at > 0 then {
     let draft = if b.history_at == list.len(history) then textbox.text(b.ed) else b.draft
-    Box { ed: textbox.of(list.get(history, b.history_at - 1) ?? ""), above: b.above, history_at: b.history_at - 1, draft: draft, armed: false }
+    Box { ed: textbox.of(list.get(history, b.history_at - 1) ?? ""), history_at: b.history_at - 1, draft: draft, armed: false }
   } else b,
 }
 
@@ -270,7 +309,7 @@ fn later(b: Box, history: List[String]) -> Box = match textbox.down(b.ed) {
   none => if b.history_at < list.len(history) then {
     let n = b.history_at + 1
     let shown = if n == list.len(history) then b.draft else list.get(history, n) ?? ""
-    Box { ed: textbox.of(shown), above: b.above, history_at: n, draft: b.draft, armed: false }
+    Box { ed: textbox.of(shown), history_at: n, draft: b.draft, armed: false }
   } else b,
 }
 
@@ -283,7 +322,7 @@ fn on_ctrl(b: Box, letter: String) -> (Box, Prompted?) = {
   else if letter != "c" then (b, none)
   else if not blank then (with_ed(b, textbox.empty()), none)
   else if b.armed then (b, some(Prompted { kind: "leave", text: "" }))
-  else (Box { ed: e, above: b.above, history_at: b.history_at, draft: b.draft, armed: true }, none)
+  else (Box { ed: e, history_at: b.history_at, draft: b.draft, armed: true }, none)
 }
 
 // ---- choosing one of a few --------------------------------------------------------------
@@ -296,7 +335,8 @@ effect fn choose(u: ui.Ui, question: String, options: List[String]) -> Int = {
   var above = 0
   while option.is_none(picked) {
     let lines = menu(u, question, options, sel)
-    above = draw(above, Frame { lines: lines, line: list.len(lines) - 1, col: 0 })!
+    io.print(drawing(above, Frame { lines: lines, line: list.len(lines) - 1, col: 0 }))
+    above = list.len(lines) - 1
     let k = next_key()!
     let (s, p) = menu_key(k, sel, list.len(options))
     sel = s

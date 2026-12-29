@@ -3,12 +3,13 @@
 import self.editor
 import self.textbox
 import self.term
+import self.ui
 
 test "keys: Enter sends, a trailing backslash continues, Ctrl+C clears then leaves" {
   let cmds = [editor.Command { name: "/help", about: "" }, editor.Command { name: "/model", about: "" }]
-  let b0 = editor.Box { ed: textbox.of("fix it"), above: 0, history_at: 0, draft: "", armed: false }
+  let b0 = editor.Box { ed: textbox.of("fix it"), history_at: 0, draft: "", armed: false }
   assert_eq(editor.on_key(b0, term.key("enter"), [], cmds).1, some(editor.Prompted { kind: "send", text: "fix it" }))
-  let cont = editor.on_key(editor.Box { ed: textbox.of("line one\\"), above: 0, history_at: 0, draft: "", armed: false }, term.key("enter"), [], cmds)
+  let cont = editor.on_key(editor.Box { ed: textbox.of("line one\\"), history_at: 0, draft: "", armed: false }, term.key("enter"), [], cmds)
   assert_eq(textbox.text(cont.0.ed), "line one\n")
   assert_eq(cont.1, none)
   let cleared = editor.on_key(b0, term.Key { kind: "ctrl", text: "c" }, [], cmds)
@@ -16,7 +17,7 @@ test "keys: Enter sends, a trailing backslash continues, Ctrl+C clears then leav
   let armed = editor.on_key(cleared.0, term.Key { kind: "ctrl", text: "c" }, [], cmds)
   assert(armed.0.armed)
   assert_eq(editor.on_key(armed.0, term.Key { kind: "ctrl", text: "c" }, [], cmds).1, some(editor.Prompted { kind: "leave", text: "" }))
-  let tabbed = editor.on_key(editor.Box { ed: textbox.of("/mo"), above: 0, history_at: 0, draft: "", armed: false }, term.key("tab"), [], cmds)
+  let tabbed = editor.on_key(editor.Box { ed: textbox.of("/mo"), history_at: 0, draft: "", armed: false }, term.key("tab"), [], cmds)
   assert_eq(textbox.text(tabbed.0.ed), "/model ")
 }
 
@@ -31,11 +32,55 @@ test "the menu moves with the arrows, wraps, and takes a digit or Esc" {
 
 test "history comes back with ↑ and the unsent text with ↓" {
   let h = ["first", "second"]
-  let b = editor.Box { ed: textbox.of("draft"), above: 0, history_at: 2, draft: "", armed: false }
+  let b = editor.Box { ed: textbox.of("draft"), history_at: 2, draft: "", armed: false }
   let one = editor.on_key(b, term.key("up"), h, []).0
   assert_eq(textbox.text(one.ed), "second")
   let two = editor.on_key(one, term.key("up"), h, []).0
   assert_eq(textbox.text(two.ed), "first")
   let back = editor.on_key(editor.on_key(two, term.key("down"), h, []).0, term.key("down"), h, []).0
   assert_eq(textbox.text(back.ed), "draft")
+}
+
+fn bounded(e: textbox.Ed, width: Int, height: Int) -> editor.Frame = {
+  let cmds = [editor.Command { name: "/日本語", about: string.repeat("長", 40) }]
+  let f = editor.frame(ui.Ui { color: false, width: width }, height, e, "長い説明", string.repeat("s", 80), cmds)
+  assert(list.len(f.lines) <= height)
+  for line in f.lines { assert(ui.columns(line) <= width) }
+  assert(f.line >= 0 and f.line < list.len(f.lines))
+  assert(f.col >= 0 and f.col < width)
+  f
+}
+
+test "frame fits wide text, pasted controls, hints and the cursor in a long history" {
+  let wide = bounded(textbox.of(string.repeat("あ", 15)), 35, 20)
+  assert_eq((wide.line, wide.col), (2, 6))
+  let paste = bounded(textbox.of("a\tb\u{1b}\r"), 35, 20)
+  assert_eq(paste.col, 9)
+  assert(string.contains(list.get(paste.lines, 1) ?? "", "a b  "))
+  assert_eq(list.len(bounded(textbox.of("/"), 10, 5).lines), 5)
+  assert_eq(list.len(bounded(textbox.of("/"), 10, 4).lines), 4)
+  assert_eq(bounded(textbox.of("あ"), 1, 1).col, 0)
+  let long = bounded(textbox.of(string.repeat("row\n", 29) + "last"), 35, 20)
+  assert_eq(list.len(long.lines), 20)
+  assert(string.contains(list.get(long.lines, long.line) ?? "", "last"))
+}
+
+test "a windowed history entry sends in full or returns to the multiline draft" {
+  let draft = "first\nsecond"
+  let entry = "hidden\n" + string.repeat("middle\n", 28) + "last"
+  let first = textbox.up(textbox.of(draft)) ?? textbox.empty()
+  let b = editor.Box { ed: first, history_at: 1, draft: "", armed: false }
+  let recalled = editor.on_key(b, term.key("up"), [entry], []).0
+  let f = bounded(recalled.ed, 35, 20)
+  assert(not string.contains(list.join(f.lines, ""), "hidden"))
+  let back = editor.on_key(recalled, term.key("down"), [entry], []).0
+  assert_eq(textbox.text(back.ed), draft)
+  assert_eq(editor.on_key(recalled, term.key("enter"), [entry], []).1,
+    some(editor.Prompted { kind: "send", text: entry }))
+}
+
+test "wipe after width shrink clears each row without sending the screen to tmux history" {
+  let output = editor.wipe((24, 80, 2, 12), 3, 35)
+  assert(not string.contains(output, "\u{1b}[J"))
+  assert_eq(output, "\r\u{1b}7\u{1b}[K\u{1b}[B\u{1b}[K\u{1b}[B\u{1b}[K\u{1b}8")
 }

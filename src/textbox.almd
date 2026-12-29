@@ -96,6 +96,14 @@ fn down(e: Ed) -> Ed? = {
 
 type Layout = { rows: List[String], row: Int, col: Int }
 
+// Keep one display character per input character, without executing pasted controls.
+fn printable(c: String) -> String = {
+  let cp = string.to_codepoint(c) ?? 0
+  if cp < 32 or (cp >= 127 and cp <= 159) then " " else c
+}
+
+fn single_line(s: String) -> String = list.join(list.map(string.to_list(s), (c) => printable(c)), "")
+
 // The text broken into rows `w` columns wide, and the cursor's row and column in them.
 // Newlines break a row; a character that would cross the edge starts the next one.
 fn layout(e: Ed, w: Int) -> Layout = {
@@ -109,10 +117,12 @@ fn layout(e: Ed, w: Int) -> Layout = {
     if i == e.cursor then { crow = list.len(rows); ccol = col }
     if c == "\n" then { list.push(rows, cur); cur = ""; col = 0 }
     else {
-      let cw = ui.char_columns(c)
+      let safe = printable(c)
+      let shown = if ui.char_columns(safe) > w then "?" else safe
+      let cw = ui.char_columns(shown)
       if col + cw > w then { list.push(rows, cur); cur = ""; col = 0 }
       if i == e.cursor then { crow = list.len(rows); ccol = col }
-      cur = cur + c
+      cur = cur + shown
       col = col + cw
     }
     i = i + 1
@@ -123,7 +133,7 @@ fn layout(e: Ed, w: Int) -> Layout = {
     ccol = col
   }
   list.push(rows, cur)
-  Layout { rows: rows, row: crow, col: ccol }
+  Layout { rows: rows, row: crow, col: int.min(ccol, w - 1) }
 }
 
 test "typing, moving and deleting keep the cursor where a person expects it" {

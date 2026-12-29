@@ -3,6 +3,7 @@ and prints what the screen was sent. Ends the program after a time limit, whatev
 
   ptydrive.py SECONDS 'KEYS@T,KEYS@T,...' -- program args...
 
+Use RESIZE=35x20@T to resize the PTY and mark the boundary in the recording.
 KEYS is a Python string literal body (\\x7f, \\r); T is seconds from the start.
 PTY_SIZE=COLUMNSxROWS (45x20) in the environment is the size of the terminal; without it
 the terminal does not say its size (0 by 0).
@@ -29,7 +30,13 @@ out = b""
 steps.sort()
 while time.time() - t0 < limit:
     while steps and time.time() - t0 >= steps[0][0]:
-        os.write(fd, steps.pop(0)[1].encode("utf-8"))
+        keys = steps.pop(0)[1]
+        if re.fullmatch(r"RESIZE=\d+x\d+", keys):
+            columns, rows = map(int, keys[7:].split("x"))
+            fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
+            out += b"\x00RESIZE\x00"
+        else:
+            os.write(fd, keys.encode("utf-8"))
     r, _, _ = select.select([fd], [], [], 0.05)
     if r:
         try:
