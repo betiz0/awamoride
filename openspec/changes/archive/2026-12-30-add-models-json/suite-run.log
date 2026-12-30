@@ -1,0 +1,22 @@
+50e53a92669bb0e3eb308a92e69a8901acf54349fd6451d7e8091092c68ddb1a
+
+Fingerprint command (run at the repository root, before and after the suites; both matched):
+change=add-models-json; { git rev-parse HEAD; git diff HEAD --binary -- ":(exclude)openspec/changes/$change/tasks.md"; git ls-files -z --others --exclude-standard | grep -zv -e 'suite-run\.log$' -e '/verify[0-9]*\.md$' -e '/d-verify[0-9]*\.md$' | grep -zvxF "openspec/changes/$change/tasks.md" | sort -z | xargs -0 -r sha256sum; } | sha256sum
+
+Command: openspec validate add-models-json --strict
+Exit code: 0
+Result: Change 'add-models-json' is valid
+
+Command: almide check
+Exit code: 0
+Result: Checked 62 files — No errors found
+
+Command: almide test
+Exit code: 0
+Result: 50 via WASM, 0 via native fallback, 0 failed (of 50 files); All 50 test file(s) passed; 209 tests in 50 files
+
+Command: ci/check.sh
+Exit code: 0
+Result: all checks passed (the nautra section is skipped: no nautra on PATH or in NAUTRA)
+
+Unverified: U-3 (--confined with nautra): command -v nautra and printenv NAUTRA both exited 1.

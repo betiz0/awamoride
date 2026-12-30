@@ -381,6 +381,120 @@ fn menu_key(k: term.Key, sel: Int, n: Int) -> (Int, Int?) = {
   else (sel, none)
 }
 
+// ---- a list to pick from (Decision 11: /model and /thinking) -----------------------------
+
+// One row of `pick`. `value` is what choosing it means; `search` is the text a typed
+// filter matches (for a model: provider, id and name); `note` says why a row with
+// `enabled: false` cannot be chosen.
+type Item = { label: String, value: String, search: String, note: String, enabled: Bool }
+
+// The state of the list: the original rows, what was typed to narrow them, and where the
+// selection sits in those narrowed rows.
+type Pick = { items: List[Item], written: String, sel: Int }
+
+// A narrowed row, keeping its place in the original list.
+type Row = { at: Int, label: String, note: String, enabled: Bool }
+
+// What a key asks for: "enter" for this conversation, "save" for Ctrl+S, "esc" to cancel.
+type Picked = { kind: String, at: Int }
+
+fn empty_item() -> Item = Item { label: "", value: "", search: "", note: "", enabled: false }
+
+fn matching_item(item: Item, words: List[String]) -> Bool =
+  list.all(words, (w) => string.contains(string.to_lower(item.search), w))
+
+fn rows_of(items: List[Item], written: String) -> List[Row] = {
+  let words = list.filter(string.split(string.to_lower(string.trim(written)), " "), (w) => w != "")
+  var out: List[Row] = []
+  var i = 0
+  for item in items {
+    if matching_item(item, words) then
+      list.push(out, Row { at: i, label: item.label, note: item.note, enabled: item.enabled })
+    i = i + 1
+  }
+  out
+}
+
+// The visible part of the rows, with their indexes in the narrowed list, at most `room`
+// lines and always holding `sel`.
+fn window_of(rows: List[Row], sel: Int, room: Int) -> List[(Int, Row)] = {
+  let n = list.len(rows)
+  let cap = int.max(1, room)
+  let start = if n <= cap then 0 else int.max(0, int.min(sel - cap + 1, n - cap))
+  var out: List[(Int, Row)] = []
+  var i = start
+  for r in list.take(list.drop(rows, start), cap) {
+    list.push(out, (i, r))
+    i = i + 1
+  }
+  out
+}
+
+// A key against the list, and what it chose (none for a key that only filters or moves).
+// Pure, so filtering, scrolling and the three endings are tested without a terminal.
+fn pick_key(k: term.Key, p: Pick) -> (Pick, Picked?) = {
+  let rows = rows_of(p.items, p.written)
+  let n = list.len(rows)
+  if k.kind == "char" or k.kind == "paste" then
+    (Pick { items: p.items, written: p.written + k.text, sel: 0 }, none)
+  else if k.kind == "backspace" then
+    (Pick { items: p.items, written: string.drop_end(p.written, 1), sel: 0 }, none)
+  else if k.kind == "up" then
+    (Pick { ...p, sel: if n == 0 then 0 else if p.sel == 0 then n - 1 else p.sel - 1 }, none)
+  else if k.kind == "down" then
+    (Pick { ...p, sel: if n == 0 then 0 else (p.sel + 1) % n }, none)
+  else if k.kind == "enter" or (k.kind == "ctrl" and k.text == "s") then {
+    let chosen = if k.kind == "enter" then "enter" else "save"
+    (p, match list.get(rows, p.sel) {
+      some(r) => if r.enabled then some(Picked { kind: chosen, at: r.at }) else none,
+      none => none,
+    })
+  } else if k.kind == "esc" or (k.kind == "ctrl" and k.text == "c") then
+    (p, some(Picked { kind: "esc", at: -1 }))
+  else (p, none)
+}
+
+fn pick_lines(u: ui.Ui, title: String, p: Pick, room: Int) -> List[String] = {
+  let rows = rows_of(p.items, p.written)
+  var lines = ["  " + ui.dim(u, "⎿ ") + ui.bold(u, title)]
+  list.push(lines, "  " + ui.cyan(u, "❯ ") + p.written + (if p.written == "" then ui.dim(u, "type to filter") else ""))
+  for row in window_of(rows, p.sel, room) {
+    let r = row.1
+    let arrow = if not r.enabled then ui.dim(u, "  ×") else if row.0 == p.sel then ui.cyan(u, "❯ ") else "  "
+    let shown = ui.fit(r.label + (if r.note == "" then "" else "  " + ui.dim(u, r.note)), u.width - 6)
+    list.push(lines, "  " + arrow + (if not r.enabled then ui.dim(u, shown) else if row.0 == p.sel then ui.cyan(u, shown) else shown))
+  }
+  if list.is_empty(rows) then list.push(lines, "  " + ui.dim(u, "nothing matches"))
+  list.push(lines, "  " + ui.dim(u, "↑↓ to choose · enter: this conversation · ctrl+s: save as default · esc: cancel"))
+  lines
+}
+
+// A filterable list under a question. Enter chooses for this conversation, Ctrl+S also
+// saves the choice as the default, and Esc or Ctrl+C declines.
+effect fn pick(u: ui.Ui, title: String, items: List[Item]) -> Picked = {
+  let (lines, _) = term.size()!
+  // An unset terminal size comes back as 0, not as the 24 rows term.size means.
+  let room = int.max(3, (if lines <= 0 then 24 else lines) - 6)
+  var p = Pick { items: items, written: "", sel: 0 }
+  var got: Picked? = none
+  var above = 0
+  while option.is_none(got) {
+    let frame_lines = pick_lines(u, title, p, room)
+    io.print(drawing(above, Frame { lines: frame_lines, line: list.len(frame_lines) - 1, col: 0 }))
+    above = list.len(frame_lines) - 1
+    let (next, done) = pick_key(next_key()!, p)
+    p = next
+    got = done
+  }
+  let result = got ?? Picked { kind: "esc", at: -1 }
+  erase(above)!
+  println("  " + ui.dim(u, "⎿ ") + ui.bold(u, title) + " " + ui.dim(u,
+    if result.kind == "esc" then "declined"
+    else if result.at < 0 then ""
+    else (list.get(items, result.at) ?? empty_item()).label))
+  result
+}
+
 test "a file's name is being typed after @, at the end of the text" {
   assert_eq(mention("look at @src/ma", true), some("src/ma"))
   assert_eq(mention("look at @", true), some(""))

@@ -1,0 +1,465 @@
+// The Responses API: the body to send and the stream to read (Decision 4).
+//
+// `store: false`: every turn is sent again, and the reasoning of an earlier turn is not
+// carried back (the conversation records `reasoning_content`, which is left out here).
+// Tools calls are `function_call` and their results `function_call_output`, tied together
+// by `call_id`. The events are folded into almai's `wire.Folded` so the caller sees the
+// same answer shape as for Chat Completions.
+//
+// Everything here is pure: no HTTP, no credentials, no files.
+
+import almai.core as core
+import almai.wire as wire
+import json
+import self.registry as registry
+
+// OpenAI Responses rejects max_output_tokens below this (pi's own limit).
+let MIN_OUTPUT_TOKENS = 16
+
+fn str_of(v: Value, key: String) -> String = value.get_string(v, key) ?? ""
+
+fn text_of(v: Value) -> String = match value.as_string(v) { ok(s) => s, err(_) => "" }
+
+// ── The request body ──
+
+fn text_item(role: String, text: String) -> Value =
+  value.object([("type", value.string("message")), ("role", value.string(role)),
+    ("content", value.array([value.object([("type", value.string(if role == "assistant" then "output_text" else "input_text")),
+      ("text", value.string(text))])]))])
+
+fn call_item(c: Value) -> Value = {
+  let f = value.get(c, "function") ?? value.object([])
+  value.object([("type", value.string("function_call")), ("call_id", value.string(str_of(c, "id"))),
+    ("name", value.string(str_of(f, "name"))), ("arguments", value.string(str_of(f, "arguments")))])
+}
+
+// One part of a user turn: text, or an image (`image_url`, as awamoride's pictures.almd
+// writes it).
+fn part_of(p: Value) -> Value? = {
+  let kind = str_of(p, "type")
+  if kind == "image_url" then {
+    let image = value.get(p, "image_url") ?? value.null()
+    let url = match value.as_string(image) { ok(s) => s, err(_) => str_of(image, "url") }
+    some(value.object([("type", value.string("input_image")), ("image_url", value.string(url))]))
+  } else if kind == "text" or kind == "input_text" then
+    some(value.object([("type", value.string("input_text")), ("text", value.string(str_of(p, "text")))]))
+  else none
+}
+
+// An OpenAI-shaped message becomes one or more Responses input items. `reasoning_content`
+// and any other unknown field are left out (Decision 4).
+fn items_of(m: Value) -> List[Value] = {
+  let role = str_of(m, "role")
+  if role == "system" then {
+    let text = str_of(m, "content")
+    if text == "" then [] else [value.object([("role", value.string("system")), ("content", value.string(text))])]
+  } else if role == "tool" then [value.object([("type", value.string("function_call_output")),
+    ("call_id", value.string(str_of(m, "tool_call_id"))), ("output", value.string(str_of(m, "content")))])]
+  else if role == "assistant" then {
+    var out: List[Value] = []
+    let text = str_of(m, "content")
+    if text != "" then { list.push(out, text_item("assistant", text)) }
+    for c in value.get_array(m, "tool_calls") ?? [] { list.push(out, call_item(c)) }
+    out
+  } else if role == "user" then {
+    match value.get(m, "content") {
+      some(c) => match value.as_string(c) {
+        ok(s) => if s == "" then [] else [text_item("user", s)],
+        err(_) => {
+          let parts = list.filter_map(value.as_array(c) ?? [], part_of)
+          if list.is_empty(parts) then [] else [value.object([("role", value.string("user")), ("content", value.array(parts))])]
+        },
+      },
+      none => [],
+    }
+  } else []
+}
+
+fn tools_of(tools: List[Value]) -> List[Value] = list.map(tools, (t) => {
+  let f = value.get(t, "function") ?? value.object([])
+  value.object([("type", value.string("function")), ("name", value.string(str_of(f, "name"))),
+    ("description", value.string(str_of(f, "description"))),
+    ("parameters", value.get(f, "parameters") ?? value.object([("type", value.string("object"))]))])
+})
+
+fn set_field(fields: List[(String, Value)], key: String, v: Value) -> List[(String, Value)] =
+  list.filter(fields, (f) => f.0 != key) + [(key, v)]
+
+fn overlay(fields: List[(String, Value)], params: List[(String, Value)]) -> List[(String, Value)] = {
+  var out = fields
+  for p in params { out = set_field(out, p.0, p.1) }
+  out
+}
+
+// The string sent as `reasoning.effort`, or "" to send no reasoning object at all.
+// An explicit null sends nothing; an omitted normal level sends its own name, and an
+// omitted `off` sends `none` (pi's rule, Decision 4, C-8).
+fn responses_effort(d: registry.Definition, level: String) -> String =
+  registry.effort_of(d, level) ?? ""
+
+// The Responses body for a defined model (Decision 4). `cap` and `sampling` come from
+// direct's pure helpers; `level` is the level the conversation actually uses.
+fn encode(d: registry.Definition, messages: List[Value], tools: List[Value], cap: Int,
+    level: String, sampling: List[(String, Value)]) -> String = {
+  var items: List[Value] = []
+  for m in messages { items = items + items_of(m) }
+  var fields = [
+    ("model", value.string(d.id)),
+    ("input", value.array(items)),
+    ("stream", value.bool(true)),
+    ("store", value.bool(false)),
+    ("max_output_tokens", value.int(int.max(MIN_OUTPUT_TOKENS, cap))),
+  ]
+  if not list.is_empty(tools) then { list.push(fields, ("tools", value.array(tools_of(tools)))) }
+  let effort = responses_effort(d, level)
+  if effort != "" then { list.push(fields, ("reasoning", value.object([("effort", value.string(effort))]))) }
+  // Structure, `store: false`, the output limit and reasoning are decided here, not by
+  // samplingParams (Decision 4, C-6).
+  let protected = ["model", "input", "tools", "stream", "store", "max_output_tokens", "reasoning"]
+  json.stringify(value.object(overlay(fields, registry.safe_sampling(sampling, protected))))
+}
+
+// ── Reading the events ──
+
+fn with_fields(f: wire.Folded, content: String, reasoning: String, calls: List[wire.ToolCall],
+    finish: String, usage: core.Usage) -> wire.Folded =
+  wire.Folded { content: content, reasoning: reasoning, calls: calls, finish: finish, usage: usage, meter: f.meter }
+
+// Responses usage: `input_tokens` includes the cached ones, as pi reads it.
+fn usage_of(u: Value?) -> core.Usage = match u {
+  none => core.no_usage(),
+  some(_) => {
+    let details = wire.field_of(u, "input_tokens_details")
+    let cached = wire.opt_num(details, "cached_tokens")
+    let cache_write = wire.opt_num(details, "cache_write_tokens")
+    let input = wire.opt_num(u, "input_tokens")
+    core.Usage {
+      input: option.map(input, (n) => int.max(0, n - core.count(cached) - core.count(cache_write))),
+      cache_read: cached,
+      cache_write: cache_write,
+      output: wire.opt_num(u, "output_tokens"),
+      reasoning: wire.opt_num(wire.field_of(u, "output_tokens_details"), "reasoning_tokens"),
+    }
+  },
+}
+
+fn with_usage(f: wire.Folded, u: Value?) -> wire.Folded =
+  with_fields(f, f.content, f.reasoning, f.calls, f.finish, wire.merge_usage(f.usage, usage_of(u)))
+
+// `output_index` -> the position in `calls`, or -1 for items that are not calls.
+fn slot_of(slots: List[(Int, Int)], index: Int) -> Int =
+  option.map(list.find(slots, (s) => s.0 == index), (s) => s.1) ?? -1
+
+fn update_call(calls: List[wire.ToolCall], i: Int, change: (wire.ToolCall) -> wire.ToolCall) -> List[wire.ToolCall] =
+  if i >= 0 and i < list.len(calls) then list.update(calls, i, change) else calls
+
+fn joined_items(items: List[Value], key: String) -> String = {
+  var out = ""
+  var first = true
+  for it in items {
+    let s = match value.get(it, key) { some(v) => text_of(v), none => "" }
+    if s != "" then {
+      if first then { out = s; first = false } else { out = out + "\n\n" + s }
+    }
+  }
+  out
+}
+
+// The text of a completed message or reasoning item, for a reply that sent no deltas.
+fn item_text(item: Value, kind: String) -> String = {
+  let parts = value.get_array(item, "content") ?? []
+  if kind == "reasoning" then joined_items(parts, "text")
+  else {
+    var out = ""
+    for p in parts {
+      let t = str_of(p, "type")
+      out = out + (if t == "refusal" then str_of(p, "refusal") else str_of(p, "text"))
+    }
+    out
+  }
+}
+
+// A reading in progress: what has been folded so far, the call slots by output index,
+// the terminal finish ("stop" or "length", "" until it arrives), and the failure, once
+// there is one.
+type Reading = { f: wire.Folded, slots: List[(Int, Int)], done: String, failure: String }
+
+fn failed(r: Reading, why: String) -> Reading = Reading { f: r.f, slots: r.slots, done: r.done, failure: why }
+
+fn fold_event(r: Reading, ev: Value) -> Reading = {
+  let kind = str_of(ev, "type")
+  if kind == "error" or (kind == "" and option.is_some(value.get(ev, "error"))) then
+    failed(r, "api error: " + json.stringify(value.get(ev, "error") ?? ev))
+  else if kind == "response.failed" then
+    failed(r, "api error: " + json.stringify(value.get(ev, "response") ?? ev))
+  else if kind == "response.incomplete" then {
+    let response = value.get(ev, "response") ?? value.object([])
+    let reason = str_of(value.get(response, "incomplete_details") ?? value.object([]), "reason")
+    if reason != "max_output_tokens" then
+      failed(r, "api error: response incomplete: " + (if reason == "" then "no reason given" else reason))
+    else {
+      let f = with_usage(r.f, value.get(response, "usage"))
+      Reading { f: with_fields(f, f.content, f.reasoning, f.calls, "length", f.usage),
+        slots: r.slots, done: "length", failure: "" }
+    }
+  } else if kind == "response.completed" then {
+    let response = value.get(ev, "response") ?? value.object([])
+    let f = with_usage(r.f, value.get(response, "usage"))
+    Reading { f: with_fields(f, f.content, f.reasoning, f.calls, "stop", f.usage),
+      slots: r.slots, done: "stop", failure: "" }
+  } else if kind == "response.output_item.added" then {
+    let item = value.get(ev, "item") ?? value.object([])
+    let i = value.get_int(ev, "output_index") ?? list.len(r.slots)
+    if str_of(item, "type") == "function_call" then {
+      let call = wire.ToolCall { id: str_of(item, "call_id"), name: str_of(item, "name"), arguments: str_of(item, "arguments") }
+      Reading { f: with_fields(r.f, r.f.content, r.f.reasoning, r.f.calls + [call], r.f.finish, r.f.usage),
+        slots: r.slots + [(i, list.len(r.f.calls))], done: r.done, failure: r.failure }
+    } else Reading { f: r.f, slots: r.slots + [(i, -1)], done: r.done, failure: r.failure }
+  } else if kind == "response.output_item.done" then {
+    let item = value.get(ev, "item") ?? value.object([])
+    let i = value.get_int(ev, "output_index") ?? -1
+    let pos = slot_of(r.slots, i)
+    let item_kind = str_of(item, "type")
+    if item_kind == "function_call" then {
+      let args = str_of(item, "arguments")
+      let f = if pos >= 0 then
+          (if args == "" then r.f else with_fields(r.f, r.f.content, r.f.reasoning,
+            update_call(r.f.calls, pos, (c) => wire.ToolCall { id: c.id, name: c.name, arguments: args }),
+            r.f.finish, r.f.usage))
+        else with_fields(r.f, r.f.content, r.f.reasoning, r.f.calls + [wire.ToolCall {
+          id: str_of(item, "call_id"), name: str_of(item, "name"), arguments: args }], r.f.finish, r.f.usage)
+      Reading { f: f, slots: list.filter(r.slots, (s) => s.0 != i), done: r.done, failure: r.failure }
+    } else if item_kind == "message" and r.f.content == "" then
+      Reading { f: with_fields(r.f, item_text(item, "message"), r.f.reasoning, r.f.calls, r.f.finish, r.f.usage),
+        slots: r.slots, done: r.done, failure: r.failure }
+    else if item_kind == "reasoning" and r.f.reasoning == "" then
+      Reading { f: with_fields(r.f, r.f.content, item_text(item, "reasoning"), r.f.calls, r.f.finish, r.f.usage),
+        slots: r.slots, done: r.done, failure: r.failure }
+    else r
+  } else if kind == "response.output_text.delta" or kind == "response.refusal.delta" then
+    Reading { f: with_fields(r.f, r.f.content + str_of(ev, "delta"), r.f.reasoning, r.f.calls, r.f.finish, r.f.usage),
+      slots: r.slots, done: r.done, failure: r.failure }
+  else if kind == "response.reasoning_text.delta" or kind == "response.reasoning_summary_text.delta" then
+    Reading { f: with_fields(r.f, r.f.content, r.f.reasoning + str_of(ev, "delta"), r.f.calls, r.f.finish, r.f.usage),
+      slots: r.slots, done: r.done, failure: r.failure }
+  else if kind == "response.reasoning_summary_part.done" then
+    Reading { f: with_fields(r.f, r.f.content, r.f.reasoning + "\n\n", r.f.calls, r.f.finish, r.f.usage),
+      slots: r.slots, done: r.done, failure: r.failure }
+  else if kind == "response.function_call_arguments.delta" then {
+    let pos = slot_of(r.slots, value.get_int(ev, "output_index") ?? -1)
+    let delta = str_of(ev, "delta")
+    Reading { f: with_fields(r.f, r.f.content, r.f.reasoning,
+      update_call(r.f.calls, pos, (c) => wire.ToolCall { id: c.id, name: c.name, arguments: c.arguments + delta }),
+      r.f.finish, r.f.usage), slots: r.slots, done: r.done, failure: r.failure }
+  } else if kind == "response.function_call_arguments.done" then {
+    let pos = slot_of(r.slots, value.get_int(ev, "output_index") ?? -1)
+    let args = str_of(ev, "arguments")
+    let f = if args == "" then r.f else with_fields(r.f, r.f.content, r.f.reasoning,
+      update_call(r.f.calls, pos, (c) => wire.ToolCall { id: c.id, name: c.name, arguments: args }),
+      r.f.finish, r.f.usage)
+    Reading { f: f, slots: r.slots, done: r.done, failure: r.failure }
+  } else r
+}
+
+// Fold the payloads of a stream, or the part of one that has arrived so far.
+fn reading(text: String) -> Reading = {
+  var r = Reading { f: wire.empty(), slots: [], done: "", failure: "" }
+  for p in wire.payloads(text) {
+    if r.failure == "" then {
+      match json.parse(p) {
+        err(e) => { r = failed(r, "unreadable answer: " + e + "; raw: " + string.take(p, 200)) },
+        ok(ev) => { r = fold_event(r, ev) },
+      }
+    }
+  }
+  r
+}
+
+// The answer written so far, for showing it as it arrives (whole lines only).
+fn partial(text: String) -> wire.Folded = reading(wire.whole_lines(text)).f
+
+// The complete answer. Without `response.completed` (or `response.incomplete` for
+// `max_output_tokens`) the stream was cut short and is a failure (Decision 4).
+fn fold(text: String) -> Result[wire.Folded, String] = {
+  let r = reading(text)
+  if r.failure != "" then err(r.failure)
+  else if r.done == "" then err("the stream ended without a terminal response event")
+  else ok(r.f)
+}
+
+// ── Tests: the request body ──
+
+fn resp_def(extra: String) -> registry.Definition =
+  registry.find(registry.definitions_of(registry.interpret(
+    "{\"providers\": {\"p\": {\"baseUrl\": \"https://p/v1\", \"api\": \"openai-responses\", " +
+    "\"models\": [{\"id\": \"m\", \"reasoning\": true" + extra + "}]}}}"
+  )), "p/m") ?? registry.d0()
+
+fn body_as(d: registry.Definition, messages: List[Value], tools: List[Value], cap: Int, level: String,
+    sampling: List[(String, Value)]) -> Value =
+  json.parse(encode(d, messages, tools, cap, level, sampling)) ?? value.object([])
+
+fn role_msg(role: String, content: String) -> Value =
+  value.object([("role", value.string(role)), ("content", value.string(content))])
+
+fn assistant_calls(content: String, reasoning: String, calls: List[(String, String, String)]) -> Value = {
+  var fields = [("role", value.string("assistant")), ("content", value.string(content)),
+    ("reasoning_content", value.string(reasoning))]
+  if not list.is_empty(calls) then list.push(fields, ("tool_calls", value.array(list.map(calls, (c) =>
+    value.object([("id", value.string(c.0)), ("type", value.string("function")),
+      ("function", value.object([("name", value.string(c.1)), ("arguments", value.string(c.2))]))])))))
+  value.object(fields)
+}
+
+fn tool_msg(id: String, content: String) -> Value =
+  value.object([("role", value.string("tool")), ("tool_call_id", value.string(id)), ("content", value.string(content))])
+
+fn sample_tool() -> Value = value.object([("type", value.string("function")),
+  ("function", value.object([("name", value.string("read")), ("description", value.string("Read a file")),
+    ("parameters", value.object([("type", value.string("object")), ("properties", value.object([]))]))]))])
+
+test "the conversation goes into input, with calls tied to their results and reasoning left out" {
+  let d = resp_def("")
+  let ms = [role_msg("system", "be brief"), role_msg("user", "look"),
+    assistant_calls("Reading.", "secret reasoning", [("c1", "read", "{\"path\":\"a.py\"}")]),
+    tool_msg("c1", "line 1"), role_msg("user", "thanks")]
+  let body = body_as(d, ms, [sample_tool()], 4096, "high", [("temperature", value.float(0.5))])
+  assert_eq(value.get_string(body, "model"), some("m"))
+  assert_eq(value.get_bool(body, "store"), some(false))
+  assert_eq(value.get_bool(body, "stream"), some(true))
+  assert_eq(value.get_float(body, "temperature"), some(0.5))
+  let input = value.get_array(body, "input") ?? []
+  assert_eq(list.len(input), 6)
+  assert_eq(str_of(list.get(input, 0) ?? value.null(), "role"), "system")
+  assert_eq(str_of(list.get(input, 0) ?? value.null(), "content"), "be brief")
+  assert_eq(str_of(list.get(input, 1) ?? value.null(), "role"), "user")
+  let assistant = list.get(input, 2) ?? value.null()
+  assert_eq(str_of(assistant, "type"), "message")
+  assert_eq(str_of(assistant, "role"), "assistant")
+  assert_eq(str_of(option.map(value.get_array(assistant, "content"), (cs) => list.first(cs) ?? value.null()) ?? value.null(), "text"), "Reading.")
+  let call = list.get(input, 3) ?? value.null()
+  assert_eq((str_of(call, "type"), str_of(call, "call_id"), str_of(call, "name")), ("function_call", "c1", "read"))
+  assert_eq(str_of(call, "arguments"), "{\"path\":\"a.py\"}")
+  let result = list.get(input, 4) ?? value.null()
+  assert_eq((str_of(result, "type"), str_of(result, "call_id"), str_of(result, "output")),
+    ("function_call_output", "c1", "line 1"))
+  // `reasoning_content` is not sent anywhere.
+  assert(not string.contains(json.stringify(body), "secret reasoning"))
+  assert(not string.contains(json.stringify(body), "reasoning_content"))
+  // The tool is flattened out of its `function` wrapper.
+  let tools = value.get_array(body, "tools") ?? []
+  assert_eq(str_of(list.first(tools) ?? value.null(), "name"), "read")
+  assert(option.is_none(value.get(list.first(tools) ?? value.null(), "function")))
+}
+
+test "images become input_image, and no tools field is sent when there are none" {
+  let d = resp_def("")
+  let image = value.object([("type", value.string("image_url")),
+    ("image_url", value.object([("url", value.string("data:image/png;base64,QUJD"))]))])
+  let msg = value.object([("role", value.string("user")), ("content", value.array([
+    value.object([("type", value.string("text")), ("text", value.string("what is it?"))]), image]))])
+  let body = body_as(d, [msg], [], 16, "off", [])
+  assert(option.is_none(value.get(body, "tools")))
+  let input = value.get_array(body, "input") ?? []
+  let parts = value.get_array(list.first(input) ?? value.null(), "content") ?? []
+  assert_eq(list.len(parts), 2)
+  assert_eq((str_of(list.get(parts, 0) ?? value.null(), "type"), str_of(list.get(parts, 0) ?? value.null(), "text")),
+    ("input_text", "what is it?"))
+  assert_eq((str_of(list.get(parts, 1) ?? value.null(), "type"),
+    str_of(list.get(parts, 1) ?? value.null(), "image_url")), ("input_image", "data:image/png;base64,QUJD"))
+  assert_eq(value.get_int(body, "max_output_tokens"), some(MIN_OUTPUT_TOKENS))
+}
+
+test "reasoning.effort and max_output_tokens follow the level and the cap" {
+  let d = resp_def(", \"thinkingLevelMap\": {\"off\": \"none\", \"minimal\": null, \"high\": \"high\"}")
+  assert_eq(value.get_string(value.get(body_as(d, [], [], 4096, "high", []), "reasoning") ?? value.null(), "effort"), some("high"))
+  assert_eq(value.get_string(value.get(body_as(d, [], [], 4096, "off", []), "reasoning") ?? value.null(), "effort"), some("none"))
+  // `off` with no map entry sends `none`, an explicit null sends nothing at all.
+  assert_eq(value.get_string(value.get(body_as(resp_def(", \"thinkingLevelMap\": {\"high\": \"high\"}"), [], [], 4096, "off", []), "reasoning") ?? value.null(), "effort"), some("none"))
+  assert(option.is_none(value.get(body_as(resp_def(", \"thinkingLevelMap\": {\"off\": null, \"high\": \"high\"}"), [], [], 4096, "off", []), "reasoning")))
+  // Below the API's lower bound, the limit is raised to 16.
+  assert_eq(value.get_int(body_as(d, [], [], 1, "high", []), "max_output_tokens"), some(16))
+  assert_eq(value.get_int(body_as(d, [], [], 8192, "high", []), "max_output_tokens"), some(8192))
+  // A model that does not reason sends no reasoning object.
+  let quiet = registry.find(registry.definitions_of(registry.interpret(
+    "{\"providers\": {\"p\": {\"api\": \"openai-responses\", \"models\": [{\"id\": \"m\"}]}}}")), "p/m") ?? registry.d0()
+  assert(option.is_none(value.get(body_as(quiet, [], [], 4096, "high", []), "reasoning")))
+}
+
+// ── Tests: reading the events ──
+
+fn event(kind: String, fields: List[(String, Value)]) -> String =
+  "data: " + json.stringify(value.object([("type", value.string(kind))] + fields)) + "\n"
+
+fn text_delta(delta: String) -> String = event("response.output_text.delta", [("delta", value.string(delta)), ("output_index", value.int(0))])
+
+fn completed(usage: String) -> String = "data: " + json.stringify(value.object([
+  ("type", value.string("response.completed")),
+  ("response", value.object([("status", value.string("completed"))] + (if usage == "" then [] else [("usage", json.parse(usage) ?? value.object([]))]))),
+])) + "\n"
+
+test "text, refusal and reasoning deltas are folded with usage" {
+  let sse = event("response.created", [("response", value.object([("id", value.string("r1"))]))])
+    + event("response.reasoning_text.delta", [("delta", value.string("think ")), ("output_index", value.int(0))])
+    + event("response.reasoning_summary_text.delta", [("delta", value.string("hard")), ("output_index", value.int(0))])
+    + text_delta("Hello ")
+    + event("response.refusal.delta", [("delta", value.string("there")), ("output_index", value.int(0))])
+    + completed("{\"input_tokens\":120,\"output_tokens\":30,\"input_tokens_details\":{\"cached_tokens\":20,\"cache_write_tokens\":10},\"output_tokens_details\":{\"reasoning_tokens\":25}}")
+  let f = fold(sse) ?? wire.empty()
+  assert_eq(f.content, "Hello there")
+  assert_eq(f.reasoning, "think hard")
+  assert_eq(f.finish, "stop")
+  assert_eq((f.usage.input, f.usage.cache_read, f.usage.cache_write, f.usage.output, f.usage.reasoning),
+    (some(90), some(20), some(10), some(30), some(25)))
+  assert(f.meter < 0.0)
+}
+
+test "several tool calls are pieced together by output index" {
+  let sse = event("response.output_item.added", [("output_index", value.int(0)), ("item", value.object([
+    ("type", value.string("function_call")), ("call_id", value.string("c1")), ("name", value.string("read"))]))])
+    + event("response.output_item.added", [("output_index", value.int(1)), ("item", value.object([
+    ("type", value.string("function_call")), ("call_id", value.string("c2")), ("name", value.string("shell"))]))])
+    + event("response.function_call_arguments.delta", [("output_index", value.int(1)), ("delta", value.string("{\"comm"))])
+    + event("response.function_call_arguments.delta", [("output_index", value.int(0)), ("delta", value.string("{\"pa"))])
+    + event("response.function_call_arguments.delta", [("output_index", value.int(0)), ("delta", value.string("th\":\"a.py\"}"))])
+    + event("response.function_call_arguments.done", [("output_index", value.int(1)), ("arguments", value.string("{\"command\":\"ls\"}"))])
+    + event("response.output_item.done", [("output_index", value.int(0)), ("item", value.object([
+      ("type", value.string("function_call")), ("call_id", value.string("c1")), ("name", value.string("read")),
+      ("arguments", value.string("{\"path\":\"a.py\"}"))]))])
+    + completed("")
+  let f = fold(sse) ?? wire.empty()
+  assert_eq(f.calls, [wire.ToolCall { id: "c1", name: "read", arguments: "{\"path\":\"a.py\"}" },
+    wire.ToolCall { id: "c2", name: "shell", arguments: "{\"command\":\"ls\"}" }])
+  assert_eq(f.finish, "stop")
+}
+
+test "incomplete for max_output_tokens is length, and other endings fail" {
+  let cut = text_delta("half")
+    + event("response.incomplete", [("response", value.object([
+      ("status", value.string("incomplete")), ("incomplete_details", value.object([("reason", value.string("max_output_tokens"))])),
+      ("usage", value.object([("input_tokens", value.int(10)), ("output_tokens", value.int(5))]))]))])
+  let f = fold(cut) ?? wire.empty()
+  assert_eq(f.content, "half")
+  assert_eq(f.finish, "length")
+  assert_eq(f.usage.output, some(5))
+  // Any other reason for incomplete, failed, and error events are failures.
+  assert(result.is_err(fold(event("response.incomplete", [("response", value.object([
+    ("incomplete_details", value.object([("reason", value.string("content_filter"))]))]))]))))
+  assert(result.is_err(fold(event("response.failed", [("response", value.object([("error", value.string("boom"))]))]))))
+  assert(result.is_err(fold("data: {\"error\":{\"message\":\"rate limited\"}}\n")))
+  // No terminal event, or unreadable JSON, is a failure; partial reading still gives the text.
+  let cut_short = text_delta("some")
+  assert(result.is_err(fold(cut_short)))
+  assert_eq(partial(cut_short).content, "some")
+  // Only whole lines are read, so a trailing partial line is left for later.
+  assert_eq(partial(text_delta("one") + text_delta("two") + "data: {\"typ").content, "onetwo")
+  assert(result.is_err(fold("data: {not json}\n")))
+}
+
+test "a whole item without deltas is read on output_item.done" {
+  let sse = event("response.output_item.done", [("output_index", value.int(0)), ("item", value.object([
+    ("type", value.string("message")), ("role", value.string("assistant")),
+    ("content", value.array([value.object([("type", value.string("output_text")), ("text", value.string("all at once"))])]))]))])
+    + completed("")
+  assert_eq((fold(sse) ?? wire.empty()).content, "all at once")
+}

@@ -15,9 +15,14 @@ import self.ui
 // (waiting.almd), "" where no keys are read.
 type Options = { root: String, model: String, effort: String, max_steps: Int, max_tokens: Int, yes: Bool, prompt: String, golemide: String, live: Bool, tui: Bool, ui: ui.Ui, runner: String,
   take_up: Bool = false, take_up_id: String = "", goal: String = "", trust_project: Bool = false,
-  plan: Bool = false, read_only: Bool = false, written: Bool = false, confined: Bool = false, aside: String = "" }
+  plan: Bool = false, read_only: Bool = false, written: Bool = false, confined: Bool = false, aside: String = "",
+  model_given: Bool = false, effort_given: Bool = false, solve_ok: Bool = true, effort_model: String = "" }
 
 fn with_model(o: Options, m: String) -> Options = { ...o, model: m }
+
+fn with_effort(o: Options, e: String) -> Options = { ...o, effort: e }
+
+fn with_solve_ok(o: Options, can: Bool) -> Options = { ...o, solve_ok: can }
 
 fn with_terminal(o: Options, tui: Bool, u: ui.Ui) -> Options = { ...o, tui: tui, ui: u }
 
@@ -32,7 +37,11 @@ fn with_terminal(o: Options, tui: Bool, u: ui.Ui) -> Options = { ...o, tui: tui,
 // `ended` is why the last request sent to the model ended, one of the words below, "" when
 // none has: a request that stopped short can be told from one that was answered, without
 // reading the conversation. Never a provider's own words, which can hold part of a key.
-type Session = { messages: List[Value], cost: Float, allow_shell: Bool, steps: Int, check: String, goal: String = "", plan: Bool = false, last_in: Int = 0, ended: String = "" }
+type Session = { messages: List[Value], cost: Float, allow_shell: Bool, steps: Int, check: String, goal: String = "", plan: Bool = false, last_in: Int = 0, ended: String = "",
+  // The thinking level actually sent in the last successful call, for the record (C-13).
+  effort: String = "",
+  // The model that level was sent to, so /resume does not save it under another model.
+  effort_model: String = "" }
 
 let ENDED_ANSWER = "answer"             // the model gave its last answer
 let ENDED_STEP_LIMIT = "step_limit"     // --max-steps was reached

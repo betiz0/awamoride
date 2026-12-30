@@ -19,14 +19,38 @@ fn message(role: String, content: String) -> Value = value.object([("role", valu
 fn tool_message(id: String, content: String) -> Value =
   value.object([("role", value.string("tool")), ("tool_call_id", value.string(id)), ("content", value.string(content))])
 
-// A tool result answers to the id of its call. A provider that leaves the id empty gets
-// one made up here, before the assistant message is recorded.
-fn with_ids(calls: List[Call], step: Int) -> List[Call] = {
+// The ids already in the conversation's calls and results, to avoid when making new ones
+// (C-1, C-20). Shared with convo and errand so every route sees the same history.
+fn used_ids(messages: List[Value]) -> List[String] =
+  list.fold(messages, [], (acc, m) => acc
+    + list.map(value.get_array(m, "tool_calls") ?? [], (c) => value.get_string(c, "id") ?? "")
+    + match value.get_string(m, "tool_call_id") { some(id) => [id], none => [] })
+
+// The one numbering rule for a tool call that has no usable id: unique against the
+// conversation's history and this reply. Shared by the conversation, the errand and the
+// direct transport so every route fills an absent id the same way (C-1).
+fn call_id(id: String, step: Int, i: Int, taken: List[String]) -> String = {
+  var candidate = if id == "" then "call_" + int.to_string(step) + "_" + int.to_string(i) else id
+  var n = 0
+  while candidate == "" or list.contains(taken, candidate) {
+    candidate = "call_" + int.to_string(step) + "_" + int.to_string(i) + "_" + int.to_string(n)
+    n = n + 1
+  }
+  candidate
+}
+
+// A tool result answers to the id of its call. A provider that leaves the id empty, or
+// returns one that hides a credential, gets an id unique in the conversation and this
+// reply, before the assistant message is recorded (C-1).
+fn with_ids(calls: List[Call], step: Int, used: List[String]) -> List[Call] = {
+  var taken = used
   var out: List[Call] = []
   var i = 0
   for c in calls {
-    list.push(out, Call { id: if c.id == "" then "call_" + int.to_string(step) + "_" + int.to_string(i) else c.id, name: c.name,
+    let id = call_id(c.id, step, i, taken)
+    list.push(out, Call { id: id, name: c.name,
       arguments: if string.trim(c.arguments) == "" then "{}" else c.arguments })
+    list.push(taken, id)
     i = i + 1
   }
   out
@@ -69,7 +93,7 @@ test "what the model reasoned goes back with the reply it led to" {
 }
 
 test "a call with no id gets one, so its result has something to answer to" {
-  let cs = with_ids([Call { id: "", name: "shell", arguments: "" }, Call { id: "x", name: "shell", arguments: "{}" }], 3)
+  let cs = with_ids([Call { id: "", name: "shell", arguments: "" }, Call { id: "x", name: "shell", arguments: "{}" }], 3, [])
   assert_eq(list.map(cs, (c) => c.id), ["call_3_0", "x"])
   assert_eq(list.map(cs, (c) => c.arguments), ["{}", "{}"])
 }

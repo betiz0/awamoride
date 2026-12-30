@@ -1,0 +1,814 @@
+// The credentials of a model a person defines, resolved, and the words a failure is shown
+// in with them taken out (Decision 8).
+//
+// A value in models.json is read as pi reads it:
+//
+//   $NAME, ${NAME}   the environment variable
+//   $$               the character $
+//   $!               the character !
+//   !command         the standard output of that command, run when the request is sent
+//
+// The two are kept apart on purpose. What decides whether a model may be chosen reads the
+// variables and nothing else: a command is run only when a request is sent, and never to
+// draw a list (spec: 認証情報の解決).
+
+import almai.answer as answer
+import almai.core as core
+import almai.live as live
+import almai.wire as wire
+import almai.wire_openai as wire_openai
+import bytes
+import env
+import fs
+import http
+import json
+import process
+import self.exchange as exchange
+import self.registry as registry
+import self.said as said
+import self.wire_responses as wire_responses
+
+// How long a command that a credential names may run (Decision 8).
+let COMMAND_LIMIT_MS = 10000
+
+// What is put in place of a value that is taken out of a sentence.
+let HIDDEN = "[hidden]"
+
+
+// A variable's name starts with a letter or `_`, then letters, digits or `_` (pi's rule).
+fn name_start(c: String) -> Bool = string.is_alpha(c) or c == "_"
+fn name_char(c: String) -> Bool = string.is_alphanumeric(c) or c == "_"
+
+fn valid_name(s: String) -> Bool = match string.first(s) {
+  some(c) => name_start(c) and string.filter(s, (ch) => not name_char(ch)) == "",
+  none => false,
+}
+
+// One piece of a value: literal text or the name of an environment variable.
+type Part = | Text(String) | Var(String)
+
+// The pieces of a value, in order, and whether the whole value is a command. What is not a
+// valid `$NAME` or `${NAME}` stays literal, as pi reads it.
+fn parse(value: String) -> (List[Part], Bool) = {
+  if string.starts_with(value, "!") then ([], true)
+  else {
+    var parts: List[Part] = []
+    var text = ""
+    var rest = value
+    while rest != "" {
+      match string.index_of(rest, "$") {
+        none => { text = text + rest; rest = "" },
+        some(i) => {
+          text = text + string.take(rest, i)
+          let after = string.drop(rest, i + 1)
+          let next = string.first(after) ?? ""
+          if next == "$" or next == "!" then { text = text + next; rest = string.drop(after, 1) }
+          else if next == "{" then {
+            match string.index_of(after, "}") {
+              none => { text = text + "$"; rest = after },
+              some(j) => {
+                let body = string.take(string.drop(after, 1), j - 1)
+                if valid_name(body) then {
+                  if text != "" then { list.push(parts, Text(text)); text = "" }
+                  list.push(parts, Var(body))
+                } else { text = text + "$" + "{" + body + "}" }
+                rest = string.drop(after, j + 1)
+              },
+            }
+          } else if next != "" and name_start(next) then {
+            let name = string.take_while(after, name_char)
+            if text != "" then { list.push(parts, Text(text)); text = "" }
+            list.push(parts, Var(name))
+            rest = string.drop(after, string.len(name))
+          } else { text = text + "$"; rest = after }
+        },
+      }
+    }
+    if text != "" then { list.push(parts, Text(text)) }
+    (parts, false)
+  }
+}
+
+// The variables a value reads, in the order they appear, and whether it is a command.
+fn reads(value: String) -> (List[String], Bool) = {
+  let (parts, is_command) = parse(value)
+  let names = list.filter_map(parts, (p) => match p {
+    Text(_) => none,
+    Var(name) => some(name),
+  })
+  (list.unique(names), is_command)
+}
+
+// The names of the variables a value needs that are not set. Nothing is run: a command is
+// never a reason here, and this is what a list is drawn with.
+effect fn missing(value: String) -> List[String] = {
+  let (names, _) = reads(value)
+  list.filter(names, (name) => option.is_none(env.get(name)))
+}
+
+fn joined(xs: List[String], sep: String) -> String = {
+  var out = ""
+  var first = true
+  for x in xs {
+    if first then { out = x; first = false }
+    else { out = out + sep + x }
+  }
+  out
+}
+
+// What a person is told when a value cannot be used: the variables that are not set.
+fn missing_note(provider: String, absent: List[String]) -> String =
+  "no " + joined(absent, ", ") + " for " + provider + ": the model is left as it was"
+
+// A command that a credential names, run with a limit and its output trimmed. A command that
+// fails, writes nothing, or runs past the limit is a failure of the provider's credential
+// (spec: 認証情報の解決).
+fn command_failure(provider: String, e: String, limit_ms: Int) -> String =
+  if string.contains(e, "timed out after") then provider + ": the command for its credential did not finish within " + int.to_string(limit_ms) + "ms"
+  else provider + ": the command for its credential could not be run: " + e
+
+effect fn command_of(provider: String, command: String, limit_ms: Int) -> Result[String, String] =
+  match process.output(process.ProcessCommand { cmd: "bash", args: ["-c", command], timeout_ms: limit_ms }) {
+    err(e) => err(command_failure(provider, e, limit_ms)),
+    ok(st) => if st.code != 0 then err(provider + ": the command for its credential ended with " + int.to_string(st.code))
+      else {
+        let out = string.trim(st.stdout)
+        if out == "" then err(provider + ": the command for its credential wrote nothing")
+        else ok(out)
+      },
+  }
+
+// `$NAME` and `${NAME}` read from the environment. Every name is set by the time this runs
+// (resolve checked).
+effect fn expand(value: String) -> String = {
+  let (parts, _) = parse(value)
+  var out = ""
+  for p in parts {
+    out = out + match p {
+      Text(s) => s,
+      Var(name) => env.get(name) ?? "",
+    }
+  }
+  out
+}
+
+// A value as it is sent. The provider is named in every failure, and a value that is not
+// there at all is no failure: a local server asks for no key.
+effect fn resolve(provider: String, value: String, limit_ms: Int) -> Result[String, String] = {
+  if value == "" then ok("")
+  else if string.starts_with(value, "!") then command_of(provider, string.drop(value, 1), limit_ms)
+  else {
+    let absent = missing(value)!
+    if not list.is_empty(absent) then err("no " + joined(absent, ", ") + " for " + provider)
+    else ok(expand(value)!)
+  }
+}
+
+// The words a failure is shown in, with every resolved value taken out of them: a
+// connection's error may quote the key it was sent (Decision 8). An empty value is no value
+// at all and changes nothing.
+fn masked(text: String, values: List[String]) -> String = {
+  var out = text
+  for v in values {
+    if v != "" then { out = string.replace(out, v, HIDDEN) }
+  }
+  out
+}
+
+// The length of a tail that could be the start of a value arriving in the next chunk.
+// A full secret is already replaced by `masked`, so only a proper prefix is held back.
+// Holding it back keeps a split credential out of what is shown while streaming (C-1).
+fn held_tail(text: String, values: List[String]) -> Int = {
+  let n = string.len(text)
+  var hold = 0
+  for v in values {
+    let vn = string.len(v)
+    var k = 1
+    while k <= n and k < vn {
+      if string.take_end(text, k) == string.take(v, k) then { hold = int.max(hold, k) }
+      k = k + 1
+    }
+  }
+  hold
+}
+
+// Mask every published part of a JSON value: keys as well as values, so a credential
+// that appears as a field name or a control string cannot leave through a reply (C-1).
+pub fn mask_value(v: Value, values: List[String]) -> Value =
+  said.masked_value(v, (s) => masked(s, values))
+
+// Parse first, then mask decoded strings: a credential written with JSON escapes is
+// decoded by the reply reader, so looking for its literal text before parsing misses it.
+fn mask_structured(text: String, values: List[String]) -> String =
+  match json.parse(text) {
+    ok(v) => json.stringify(mask_value(v, values)),
+    err(_) => masked(text, values),
+  }
+
+// The calls that answer to their tool calls, with an id unique against the conversation's
+// history and this reply. The id that leaves direct is the id the caller uses for the
+// result; `convo.with_ids` and `exchange.with_ids` apply the same rule to their own call
+// types (C-1, C-20).
+fn masked_call_ids(calls: List[wire.ToolCall], values: List[String], step: Int, used: List[String]) -> List[wire.ToolCall] = {
+  var taken = used
+  var out: List[wire.ToolCall] = []
+  var i = 0
+  for c in calls {
+    let id = exchange.call_id(if contains_value(c.id, values) then "" else c.id, step, i, taken)
+    list.push(out, wire.ToolCall { id: id, name: masked(c.name, values),
+      arguments: mask_structured(c.arguments, values) })
+    list.push(taken, id)
+    i = i + 1
+  }
+  out
+}
+
+// An unfinished line is masked at this boundary before it is shown: replace any full
+// credential and hold back a tail that could be the start of one arriving in the next
+// chunk (C-1). Callers apply this to the text they display, after decoding the shape.
+pub fn safe_partial(text: String, values: List[String], written: Bool) -> String = {
+  let hold = held_tail(text, values)
+  string.drop_end(masked(text, values), hold)
+}
+
+// Parse settled replies before masking, and let the caller that knows the written-loop
+// shape resolve body references first. `masked_folded` publishes only the masked parsed
+// body, and hands back the failure reason with the raw text otherwise (C-1).
+fn masked_folded(values: List[String], api: String, status: Int, raw: String, ra: Int, step: Int, used: List[String]) -> Result[wire.Folded, core.LlmError] = {
+  let parsed = if api == "openai-responses" then wire_responses.fold(raw)
+    else match answer.read_http(answer.Shape { kind: "chat", schema_tool: false }, status, raw, ra) {
+      err(_) => err("unreadable answer"),
+      ok((folded, _)) => ok(folded),
+    }
+  match parsed {
+    err(_) => if api == "openai-responses" then err(core.ErrUnreadable("unreadable answer"))
+      else match answer.read_http(answer.Shape { kind: "chat", schema_tool: false }, status,
+          masked(raw, values), ra) {
+        err(e) => err(core.ErrUnreadable(core.error_text(e))),
+        ok(_) => err(core.ErrUnreadable("the answer could not be read")),
+      },
+    ok(f) => {
+      ok(wire.Folded { content: f.content,
+        reasoning: masked(f.reasoning, values),
+        calls: masked_call_ids(f.calls, values, step, used),
+        finish: f.finish, usage: f.usage, meter: f.meter })
+    },
+  }
+}
+
+fn contains_value(text: String, values: List[String]) -> Bool =
+  list.any(values, (v) => v != "" and string.contains(text, v))
+
+// ── The Chat Completions request ──
+
+// pi's output limit when the model does not name one, the room left for tools and the
+// answer, and the smallest limit worth sending (Decision 7).
+let CHAT_DEFAULT_MAX_TOKENS = 16384
+let CONTEXT_MARGIN = 4096
+let MIN_OUTPUT = 1
+let ANSWER_ROOM = 1024
+
+// Hosts whose quirks are not written out in `compat`, as pi detects them (Decision 6).
+let MAX_TOKENS_HOSTS = ["z.ai", "api.moonshot.", "together", "integrate.api.nvidia.com",
+  "gateway.ai.cloudflare.com", "api.ant-ling.com", "deepseek.com", "chutes.ai"]
+let NO_EFFORT_HOSTS = ["api.x.ai", "z.ai", "api.moonshot.", "together", "integrate.api.nvidia.com",
+  "gateway.ai.cloudflare.com", "api.ant-ling.com"]
+
+fn host_of(base_url: String) -> String = {
+  let rest = match string.index_of(base_url, "://") {
+    some(i) => string.drop(base_url, i + 3),
+    none => base_url,
+  }
+  string.to_lower(string.take_while(rest, (c) => c != "/" and c != "?" and c != "#" and c != ":"))
+}
+
+fn host_in(host: String, markers: List[String]) -> Bool = list.any(markers, (m) => string.contains(host, m))
+
+fn compat_str(d: registry.Definition, key: String) -> String = value.get_string(d.compat, key) ?? ""
+
+fn compat_bool(d: registry.Definition, key: String) -> Bool? = value.get_bool(d.compat, key)
+
+// The field for the output limit: written in compat, else the host's habit.
+fn max_tokens_field(d: registry.Definition) -> String =
+  match compat_str(d, "maxTokensField") {
+    "" => if host_in(host_of(d.base_url), MAX_TOKENS_HOSTS) then "max_tokens" else "max_completion_tokens",
+    f => f,
+  }
+
+fn supports_reasoning_effort(d: registry.Definition) -> Bool =
+  compat_bool(d, "supportsReasoningEffort") ?? not host_in(host_of(d.base_url), NO_EFFORT_HOSTS)
+
+fn supports_usage_in_streaming(d: registry.Definition) -> Bool =
+  compat_bool(d, "supportsUsageInStreaming") ?? true
+
+fn is_openrouter(d: registry.Definition) -> Bool =
+  string.contains(host_of(d.base_url), "openrouter.ai")
+
+fn thinking_format(d: registry.Definition) -> String =
+  match compat_str(d, "thinkingFormat") {
+    "" => if is_openrouter(d) then "openrouter" else "openai",
+    f => f,
+  }
+
+// The headers of a request: the person's headers, and the key only when there is one.
+fn request_headers(d: registry.Definition, api_key: String) -> List[(String, String)] =
+  [("Content-Type", "application/json")] + d.headers
+    + (if api_key == "" then [] else [("Authorization", "Bearer " + api_key)])
+
+// `ceil(bytes / 3)`: pi's rough token measure over UTF-8 bytes (Decision 7).
+fn estimate_tokens(text: String) -> Int = (bytes.len(bytes.from_string(text)) + 2) / 3
+
+fn estimate_messages(messages: List[Value], tools: List[Value]) -> Int =
+  estimate_tokens(json.stringify(value.array(messages)) + json.stringify(value.array(tools)))
+
+// The output cap after the input estimate and the margin are taken out of contextWindow.
+// A model with no contextWindow keeps the cap it was given; a full one leaves MIN_OUTPUT.
+fn cap_with_context(context_window: Int?, requested: Int, input_estimate: Int) -> Int =
+  match context_window {
+    none => int.max(MIN_OUTPUT, requested),
+    some(w) => int.max(MIN_OUTPUT, int.min(requested, w - input_estimate - CONTEXT_MARGIN)),
+  }
+
+fn output_cap(d: registry.Definition, requested: Int, messages: List[Value], tools: List[Value]) -> Int =
+  cap_with_context(d.context_window, int.min(requested, d.max_tokens ?? CHAT_DEFAULT_MAX_TOKENS),
+    estimate_messages(messages, tools))
+
+// The smallest output each API accepts (Decision 4, C-5).
+fn min_output(d: registry.Definition) -> Int =
+  if d.api == "openai-responses" then wire_responses.MIN_OUTPUT_TOKENS else MIN_OUTPUT
+
+// Whether the next input leaves room for the API's minimum output in contextWindow.
+fn fits_context(d: registry.Definition, messages: List[Value], tools: List[Value]) -> Bool =
+  match d.context_window {
+    none => true,
+    some(w) => w - estimate_messages(messages, tools) - CONTEXT_MARGIN >= min_output(d),
+  }
+
+fn too_big(d: registry.Definition, messages: List[Value], tools: List[Value]) -> Bool =
+  not fits_context(d, messages, tools)
+
+fn too_big_opt(d: registry.Definition?, messages: List[Value], tools: List[Value]) -> Bool =
+  match d { some(x) => too_big(x, messages, tools), none => false }
+
+// Last wins, key by key, as pi lays `samplingParamsByThinkingLevel` over `samplingParams`.
+fn merged_object(a: Value, b: Value) -> Value = {
+  let ak = value.as_object(a) ?? []
+  let bk = value.as_object(b) ?? []
+  let keys = list.unique(list.map(ak, (p) => p.0) + list.map(bk, (p) => p.0))
+  value.object(list.map(keys, (k) => (k, or_else_opt(value.get(b, k), value.get(a, k)) ?? value.null())))
+}
+
+fn or_else_opt[A](a: A?, b: A?) -> A? = match a { some(_) => a, none => b }
+
+fn sampling_of(d: registry.Definition, level: String) -> List[(String, Value)] =
+  value.as_object(merged_object(d.sampling, value.get(d.by_level, level) ?? value.object([]))) ?? []
+
+fn without_fields(fields: List[(String, Value)], keys: List[String]) -> List[(String, Value)] =
+  list.filter(fields, (f) => not list.contains(keys, f.0))
+
+fn set_field(fields: List[(String, Value)], key: String, v: Value) -> List[(String, Value)] =
+  without_fields(fields, [key]) + [(key, v)]
+
+fn overlay(fields: List[(String, Value)], params: List[(String, Value)]) -> List[(String, Value)] = {
+  var out = fields
+  for p in params { out = set_field(out, p.0, p.1) }
+  out
+}
+
+// The `reasoning.effort` object OpenRouter reads, or none when `off` is explicitly null.
+fn openrouter_reasoning(d: registry.Definition, level: String, mapped: String) -> Value? =
+  if not d.reasoning then none
+  else match registry.effort_of(d, level) {
+    some(e) => some(value.object([("effort", value.string(e))])),
+    none => none,
+  }
+
+// The Chat Completions body to send for a defined model (Decision 1, 5, 6, 7). `level`
+// is the level the conversation actually uses; the map's string for it goes out as effort.
+fn body_of(d: registry.Definition, messages: List[Value], tools: List[Value], requested: Int, level: String) -> String = {
+  let cap = output_cap(d, requested, messages, tools)
+  let mapped = registry.normal_effort(d, level) ?? ""
+  let encoded = wire_openai.encode(wire.Ask { model_id: d.id, provider: d.provider,
+    messages: messages, tools: tools, max_tokens: cap, effort: mapped, schema: none })
+  match json.parse(encoded.body) {
+    err(_) => encoded.body,
+    ok(doc) => {
+      var fields = value.as_object(doc) ?? []
+      // almai's encode picks `provider`-specific defaults; the definition's compat wins.
+      fields = without_fields(fields, ["max_tokens", "max_completion_tokens", "stream_options", "usage",
+        "reasoning_effort", "reasoning"])
+      fields = set_field(fields, max_tokens_field(d), value.int(cap))
+      if supports_usage_in_streaming(d) then {
+        fields = set_field(fields, "stream_options", value.object([("include_usage", value.bool(true))]))
+      }
+      let format = thinking_format(d)
+      if is_openrouter(d) then {
+        fields = set_field(fields, "usage", value.object([("include", value.bool(true))]))
+      }
+      if supports_reasoning_effort(d) then {
+        if format == "openrouter" then {
+          match openrouter_reasoning(d, level, mapped) {
+            some(r) => { fields = set_field(fields, "reasoning", r) },
+            none => (),
+          }
+        } else {
+          let effort = if level == "off" then registry.level_value(d, "off") ?? "" else mapped
+          if effort != "" then { fields = set_field(fields, "reasoning_effort", value.string(effort)) }
+        }
+      }
+      // A thinking budget is sent when compat names its field, even where reasoning_effort
+      // is not supported; `off` sends none (Decision 5).
+      let budget_field = compat_str(d, "thinkingTokenBudgetField")
+      if level != "off" and budget_field != "" and d.reasoning then {
+        let budget = int.min(registry.budget_of(level), int.max(0, cap - ANSWER_ROOM))
+        if budget > 0 then { fields = set_field(fields, budget_field, value.int(budget)) }
+      }
+      // Sampling may not change the model, output limit, compat choices or reasoning (C-6).
+      let protected = ["model", "messages", "tools", "stream", "stream_options", "usage",
+        "reasoning", "reasoning_effort", "max_tokens", "max_completion_tokens",
+        max_tokens_field(d), compat_str(d, "thinkingTokenBudgetField")]
+      fields = overlay(fields, registry.safe_sampling(sampling_of(d, level), protected))
+      json.stringify(value.object(fields))
+    },
+  }
+}
+
+// ── Sending a defined model ──
+
+// Where the two APIs live, under the provider's baseUrl (Decision 4).
+fn endpoint_of(d: registry.Definition) -> String =
+  (string.strip_suffix(d.base_url, "/") ?? d.base_url)
+    + (if d.api == "openai-responses" then "/responses" else "/chat/completions")
+
+// The body for either API: Chat Completions through almai's encode, Responses through
+// wire_responses with direct's pure cap and sampling (Decision 1, 4).
+fn body_for(d: registry.Definition, messages: List[Value], tools: List[Value], max_tokens: Int, level: String) -> String =
+  if d.api == "openai-responses" then
+    wire_responses.encode(d, messages, tools, output_cap(d, max_tokens, messages, tools), level, sampling_of(d, level))
+  else body_of(d, messages, tools, max_tokens, level)
+
+// What a /model or startup check sees, without running any credential command (Decision 8).
+effect fn check(d: registry.Definition) -> Result[Unit, String] = {
+  if d.problem != "" then err(d.problem)
+  else if d.base_url == "" then err(d.provider + ": no baseUrl")
+  else {
+    var absent: List[String] = missing(d.api_key)!
+    for h in d.headers { absent = absent + missing(h.1)! }
+    let unique = list.unique(absent)
+    if not list.is_empty(unique) then err(missing_note(d.provider, unique))
+    else ok(())
+  }
+}
+
+// Resolve the person's headers when the request is sent; every resolved value is a secret
+// that is taken out of a failure's words (Decision 8).
+effect fn resolve_headers(d: registry.Definition) -> Result[(List[(String, String)], List[String]), String] = {
+  var headers: List[(String, String)] = []
+  var secrets: List[String] = []
+  var problem = ""
+  for h in d.headers {
+    if problem == "" then {
+      match resolve(d.provider, h.1, COMMAND_LIMIT_MS) {
+        err(e) => { problem = e },
+        ok(v) => {
+          list.push(headers, (h.0, v))
+          if v != "" then { list.push(secrets, v) }
+        },
+      }
+    }
+  }
+  if problem != "" then err(problem) else ok((headers, list.unique(secrets)))
+}
+
+// A request in flight: the runtime's call handle, the chunks that have arrived, when it
+// began, which API it speaks, and what to hide if it fails.
+type Call = { handle: http.HttpCall, stream: String, t0: Int, api: String, secrets: List[String], step: Int }
+
+// The answer in model.almd's shape, with tool calls and usage from wire.Folded.
+type Reply = { content: String, reasoning: String, calls: List[wire.ToolCall], finish: String,
+  usd: Float, input_tokens: Int, cached_tokens: Int, output_tokens: Int, ms: Int }
+
+effect fn start_request(d: registry.Definition, messages: List[Value], tools: List[Value], max_tokens: Int,
+    level: String, limits: live.Limits, step: Int, oversize: Bool) -> Result[Call, String] =
+  if not oversize and too_big(d, messages, tools) then
+    err(registry.spec_of(d) + ": the next input leaves no room for the API's minimum output in contextWindow; a note is needed first")
+  else match resolve(d.provider, d.api_key, COMMAND_LIMIT_MS) {
+    err(e) => err(masked(e, [])),
+    ok(key) => {
+      let first = if key == "" then [] else [key]
+      match resolve_headers(d) {
+        err(e) => err(masked(e, first)),
+        ok((headers, hs)) => {
+          let secrets = first + hs
+          let sent_d = { ...d, headers: headers }
+          let body = body_for(d, messages, tools, max_tokens, level)
+          let bounded = http.HttpLimits { total_ms: limits.total_s * 1000, idle_ms: limits.idle_s * 1000 }
+          match fs.create_temp_file("comide-direct") {
+            err(e) => err(masked("temp file: " + e, secrets)),
+            ok(stream) => match http.start(http.new_request("POST", endpoint_of(d), body,
+                request_headers(sent_d, key)), bounded) {
+              err(e) => err(masked("transport: " + e, secrets)),
+              ok(handle) => ok(Call { handle: handle, stream: stream, t0: datetime.now_ms(),
+                api: d.api, secrets: secrets, step: step }),
+            },
+          }
+        },
+      }
+    },
+  }
+
+effect fn is_done(c: Call) -> Bool = option.is_some(http.poll(c.handle))
+
+// What has been written so far, for showing the answer as it arrives (whole lines only).
+effect fn text_so_far(c: Call) -> String = {
+  let _ = fs.append_text(c.stream, http.read_new(c.handle))
+  let text = wire.whole_lines(fs.read_text(c.stream) ?? "")
+  if c.api == "openai-responses" then wire_responses.partial(text).content
+  else match wire_openai.fold(text) { ok(f) => f.content, err(_) => "" }
+}
+
+effect fn abandon(c: Call) -> Unit = {
+  http.cancel(c.handle)
+  let _ = fs.remove(c.stream)
+  ()
+}
+
+// Retry-After, in the shape almai.core reads it.
+fn retry_after(r: http.HttpResponse) -> Int =
+  core.retry_after_in(list.join(list.filter_map(["retry-after-ms", "retry-after"],
+    (k) => option.map(http.header(r, k), (v) => k + ": " + v)), "\n"))
+
+fn fold_response(c: Call, status: Int, body: String, ra: Int, used: List[String]) -> Result[wire.Folded, core.LlmError] =
+  match masked_folded(c.secrets, c.api, status, body, ra, c.step, used) {
+    err(e) if core.error_text(e) == "the answer could not be read" => err(match wire_responses.fold(body) {
+      err(e) if c.api == "openai-responses" and string.starts_with(e, "api error: ") =>
+        core.classify(0, masked(e, c.secrets), ra),
+      err(e) if c.api == "openai-responses" and string.starts_with(e, "unreadable answer: ") =>
+        core.ErrUnreadable(masked(string.drop(e, 19), c.secrets)),
+      err(e) if c.api == "openai-responses" => core.ErrUnreadable(masked(e, c.secrets)),
+      _ => match answer.read_http(answer.Shape { kind: "chat", schema_tool: false }, status,
+          masked(body, c.secrets), ra) {
+        err(e) => e,
+        ok(_) => core.ErrUnreadable("the answer could not be read"),
+      },
+    }),
+    err(e) => err(e),
+    ok(f) => ok(f),
+  }
+
+fn reply_of(c: Call, f: wire.Folded, ms: Int, written: Bool) -> Reply = {
+  let calls = list.filter(f.calls, (x) => x.name != "")
+  Reply { content: if written then f.content else masked(f.content, c.secrets), reasoning: f.reasoning, calls: calls,
+    finish: core.finish_name(core.settled_finish(f.finish, not list.is_empty(calls))),
+    usd: if f.meter >= 0.0 then f.meter else 0.0,
+    input_tokens: core.count(f.usage.input), cached_tokens: core.count(f.usage.cache_read),
+    output_tokens: core.count(f.usage.output), ms: ms }
+}
+
+// The finished answer, with every resolved value taken out of a failure or a reply
+// before either leaves direct (Decision 8, C-1). `written` is set only for
+// `finish_written`, whose caller parses body references before masking (C-1).
+effect fn finish_call(c: Call, used: List[String], written: Bool) -> Result[Reply, String] = {
+  let answered = http.wait(c.handle)
+  let _ = fs.remove(c.stream)
+  match answered {
+    err(e) => err(masked(core.error_text(answer.call_failure(masked(e, c.secrets))), c.secrets)),
+    ok(r) => {
+      let ra = retry_after(r)
+      let status = http.status(r)
+      let raw = http.body(r)
+      let body = wire.whole_lines(raw)
+      if status < 200 or status >= 300 then
+        err(masked(core.error_text(core.classify(status, masked(raw, c.secrets), ra)), c.secrets))
+      else match fold_response(c, status, body, ra, used) {
+        err(e) => err(masked(core.error_text(e), c.secrets)),
+        ok(f) => ok(reply_of(c, f, datetime.now_ms() - c.t0, written)),
+      }
+    },
+  }
+}
+
+effect fn finish(c: Call, used: List[String]) -> Result[Reply, String] = finish_call(c, used, false)
+
+// The one exit that carries the content before body references are resolved and masked.
+// Only the written loops of a conversation and an errand may call it (C-1).
+effect fn finish_written(c: Call, used: List[String]) -> Result[Reply, String] = finish_call(c, used, true)
+
+test "a value is read as pi writes it" {
+  let saved = env.get("COMIDE_TEST_KEY") ?? ""
+  env.set("COMIDE_TEST_KEY", "sekret")!
+  // A `${NAME}` form is written here in two pieces: `${` would interpolate.
+  let braced = "$" + "{COMIDE_TEST_KEY}"
+  assert_eq(reads("$COMIDE_TEST_KEY"), (["COMIDE_TEST_KEY"], false))
+  assert_eq(reads(braced), (["COMIDE_TEST_KEY"], false))
+  assert_eq(reads("$_A1 $COMIDE_TEST_KEY $COMIDE_TEST_KEY"), (["_A1", "COMIDE_TEST_KEY"], false))
+  // `$A-B` reads `$A` and leaves `-B`; only `${...}` checks the whole name, so an invalid
+  // or unclosed braced form stays literal.
+  assert_eq(reads("$1 $A-B"), (["A"], false))
+  assert_eq(reads("$" + "{1BAD} $" + "{A-B} $" + "{UNCLOSED"), ([], false))
+  assert_eq(resolve("p", "$1 " + braced + " $" + "{1BAD}", 1000)!, "$1 sekret $" + "{1BAD}")
+  assert_eq(resolve("p", "a$$b", 1000)!, "a$b")
+  assert_eq(resolve("p", "a$!b", 1000)!, "a!b")
+  assert_eq(resolve("p", "plain", 1000)!, "plain")
+  assert_eq(resolve("p", "", 1000)!, "")
+  // A variable that is not set is named, and nothing is sent.
+  assert_eq(missing("$COMIDE_NOT_SET")!, ["COMIDE_NOT_SET"])
+  assert_eq(missing_note("p", ["COMIDE_NOT_SET"]), "no COMIDE_NOT_SET for p: the model is left as it was")
+  assert(result.is_err(resolve("p", "$COMIDE_NOT_SET", 1000)))
+  env.set("COMIDE_TEST_KEY", saved)!
+  // A list is drawn without running anything.
+  let dir = fs.create_temp_dir("comide-direct")!
+  let marker = dir + "/ran"
+  let cmd = "!touch " + marker
+  assert_eq(reads(cmd), ([], true))
+  assert_eq(missing(cmd)!, [])
+  assert(not fs.exists(marker))
+  fs.remove_all(dir)!
+}
+
+test "a command that a credential names is run with a limit" {
+  assert_eq(command_of("p", "echo hi", 5000)!, "hi")
+  assert_eq(resolve("p", "!echo hi", 5000)!, "hi")
+  // A command that fails, or writes nothing, is a failure of the credential.
+  assert(result.is_err(command_of("p", "exit 3", 5000)))
+  assert(result.is_err(command_of("p", "true", 5000)))
+  // One that runs past the limit is stopped and is a failure that names the provider and limit.
+  let slow = result.to_err_option(command_of("p", "sleep 5", 300)) ?? ""
+  assert(result.is_err(command_of("p", "sleep 5", 300)))
+  assert(string.contains(slow, "p"))
+  assert(string.contains(slow, "300ms"))
+}
+
+test "a value that was resolved is taken out of the words shown" {
+  let body = "{\"error\":\"bad key sk-abc123 for p\"}"
+  let out = masked(body, ["sk-abc123"])
+  assert(not string.contains(out, "sk-abc123"))
+  assert(string.contains(out, HIDDEN))
+  // Every resolved value is taken out, however short; an empty one changes nothing.
+  assert_eq(masked(body, [""]), body)
+  assert_eq(masked(body, []), body)
+  assert_eq(masked("a b c", ["a"]), HIDDEN + " b c")
+  assert_eq(masked("Bearer sk-a + x-hdr: v1", ["sk-a", "v1"]), "Bearer " + HIDDEN + " + x-hdr: " + HIDDEN)
+}
+
+// ── Tests: the request body ──
+
+fn chat_def(extra: String, host: String, compat: String) -> registry.Definition =
+  registry.find(registry.definitions_of(registry.interpret(
+    "{\"providers\": {\"p\": {\"baseUrl\": \"https://" + host + "/v1\", " +
+    compat + "\"models\": [{\"id\": \"m\"" + extra + "}]}}}"
+  )), "p/m") ?? registry.d0()
+
+fn user_msg(text: String) -> Value = value.object([("role", value.string("user")), ("content", value.string(text))])
+
+fn body_as(d: registry.Definition, messages: List[Value], requested: Int, level: String) -> Value =
+  json.parse(body_of(d, messages, [], requested, level)) ?? value.object([])
+
+test "samplingParams and per-level values are laid over the chat body" {
+  let d = chat_def(", \"maxTokens\": 8192, " +
+    "\"samplingParams\": {\"temperature\": 1.0, \"top_p\": 0.95}, " +
+    "\"samplingParamsByThinkingLevel\": {\"off\": {\"temperature\": 0.7}, \"high\": {\"top_p\": 0.8}}",
+    "api.example.com", "")
+  let off = body_as(d, [user_msg("hi")], 16384, "off")
+  assert_eq(value.get_float(off, "temperature"), some(0.7))
+  assert_eq(value.get_float(off, "top_p"), some(0.95))
+  assert_eq(value.get_int(off, "max_completion_tokens"), some(8192))
+  assert(option.is_none(value.get(off, "max_tokens")))
+  assert_eq(value.get_bool(value.get(off, "stream_options") ?? value.object([]), "include_usage"), some(true))
+  let high = body_as(d, [user_msg("hi")], 16384, "high")
+  assert_eq(value.get_float(high, "temperature"), some(1.0))
+  assert_eq(value.get_float(high, "top_p"), some(0.8))
+  // A smaller value asked by the caller wins over the model's maxTokens.
+  assert_eq(value.get_int(body_as(d, [user_msg("hi")], 512, "off"), "max_completion_tokens"), some(512))
+}
+
+test "compat chooses the max tokens field, effort, usage and budget" {
+  let d = chat_def(", \"maxTokens\": 8192, \"reasoning\": true, " +
+    "\"thinkingLevelMap\": {\"high\": \"high\"}, " +
+    "\"samplingParamsByThinkingLevel\": {\"high\": {\"temperature\": 0.4}}",
+    "api.example.com", "\"compat\": {\"maxTokensField\": \"max_tokens\", " +
+      "\"supportsReasoningEffort\": false, \"supportsUsageInStreaming\": false}, ")
+  let body = body_as(d, [user_msg("hi")], 16384, "high")
+  assert_eq(value.get_int(body, "max_tokens"), some(8192))
+  assert(option.is_none(value.get(body, "max_completion_tokens")))
+  assert(option.is_none(value.get(body, "reasoning_effort")))
+  assert(option.is_none(value.get(body, "stream_options")))
+  assert_eq(value.get_float(body, "temperature"), some(0.4))
+  // A budget named in compat is sent even without reasoning_effort, clamped to leave 1024.
+  let with_budget = chat_def(", \"maxTokens\": 8192, \"reasoning\": true", "api.example.com",
+    "\"compat\": {\"supportsReasoningEffort\": false, \"thinkingTokenBudgetField\": \"reasoning_budget\"}, ")
+  assert_eq(value.get_int(body_as(with_budget, [user_msg("hi")], 16384, "high"), "reasoning_budget"), some(7168))
+  // With effort on, `thinkingTokenBudgetField` gets pi's level budget and 1024 of answer room.
+  let budget = chat_def(", \"maxTokens\": 8192, \"reasoning\": true, " +
+    "\"thinkingLevelMap\": {\"high\": \"high\"}",
+    "api.example.com", "\"compat\": {\"thinkingTokenBudgetField\": \"reasoning_budget\"}, ")
+  let with_level = body_as(budget, [user_msg("hi")], 16384, "high")
+  assert_eq(value.get_string(with_level, "reasoning_effort"), some("high"))
+  assert_eq(value.get_int(with_level, "reasoning_budget"), some(7168))
+  assert(option.is_none(value.get(body_as(budget, [user_msg("hi")], 16384, "off"), "reasoning_budget")))
+}
+
+test "the host table fills in what compat leaves out" {
+  let common = ", \"reasoning\": true, \"thinkingLevelMap\": {\"high\": \"high\"}"
+  let plain_max = ["api.z.ai", "api.moonshot.cn", "api.together.ai", "integrate.api.nvidia.com",
+    "gateway.ai.cloudflare.com", "api.ant-ling.com", "api.deepseek.com", "chutes.ai"]
+  for host in plain_max {
+    let d = chat_def(common, host, "")
+    let body = body_as(d, [user_msg("hi")], 1000, "high")
+    assert_eq(max_tokens_field(d), "max_tokens")
+    assert_eq(value.get_int(body, "max_tokens"), some(1000))
+    assert(option.is_none(value.get(body, "max_completion_tokens")))
+    if host_in(host, NO_EFFORT_HOSTS) then {
+      assert(not supports_reasoning_effort(d))
+      assert(option.is_none(value.get(body, "reasoning_effort")))
+    } else {
+      assert(supports_reasoning_effort(d))
+      assert_eq(value.get_string(body, "reasoning_effort"), some("high"))
+    }
+  }
+  // x.ai takes max_completion_tokens and no reasoning effort; other hosts take effort.
+  let xai = chat_def(common, "api.x.ai", "")
+  assert(not supports_reasoning_effort(xai))
+  assert_eq(max_tokens_field(xai), "max_completion_tokens")
+  assert(option.is_none(value.get(body_as(xai, [user_msg("hi")], 1000, "high"), "reasoning_effort")))
+  let other = chat_def(common, "api.example.com", "")
+  assert_eq(value.get_string(body_as(other, [user_msg("hi")], 1000, "high"), "reasoning_effort"), some("high"))
+  // Written compat wins over the host's habit, both ways.
+  let override = chat_def(common, "api.x.ai", "\"compat\": {\"supportsReasoningEffort\": true}, ")
+  assert_eq(value.get_string(body_as(override, [user_msg("hi")], 1000, "high"), "reasoning_effort"), some("high"))
+  let deep = chat_def(common, "api.deepseek.com", "\"compat\": {\"maxTokensField\": \"max_completion_tokens\"}, ")
+  assert_eq(max_tokens_field(deep), "max_completion_tokens")
+  assert_eq(host_of("https://API.Z.AI:443/v1"), "api.z.ai")
+}
+
+test "OpenRouter gets reasoning.effort and reports its cost" {
+  let d = chat_def(", \"reasoning\": true, " +
+    "\"thinkingLevelMap\": {\"off\": \"none\", \"high\": \"high\"}", "openrouter.ai", "")
+  let high = body_as(d, [user_msg("hi")], 1000, "high")
+  let reasoning = value.get(high, "reasoning") ?? value.object([])
+  assert_eq(value.get_string(reasoning, "effort"), some("high"))
+  assert_eq(value.get_bool(value.get(high, "usage") ?? value.object([]), "include"), some(true))
+  let off = body_as(d, [user_msg("hi")], 1000, "off")
+  assert_eq(value.get_string(value.get(off, "reasoning") ?? value.object([]), "effort"), some("none"))
+  // An explicit null for `off` sends no reasoning object at all.
+  let quiet = chat_def(", \"reasoning\": true, " +
+    "\"thinkingLevelMap\": {\"off\": null, \"high\": \"high\"}", "openrouter.ai", "")
+  assert(option.is_none(value.get(body_as(quiet, [user_msg("hi")], 1000, "off"), "reasoning")))
+  // `thinkingFormat: openrouter` on another host still speaks reasoning.effort.
+  let format = chat_def(", \"reasoning\": true", "api.example.com",
+    "\"compat\": {\"thinkingFormat\": \"openrouter\"}, ")
+  assert_eq(value.get_string(value.get(body_as(format, [user_msg("hi")], 1000, "medium"), "reasoning") ?? value.object([]), "effort"), some("medium"))
+}
+
+test "headers carry the person's values and the key only when there is one" {
+  let d = chat_def(", \"apiKey\": \"$P_KEY\", \"headers\": {\"X-A\": \"1\"}", "api.example.com", "")
+  let hs = request_headers(d, "sk-x")
+  assert(list.contains(hs, ("Content-Type", "application/json")))
+  assert(list.contains(hs, ("X-A", "1")))
+  assert(list.contains(hs, ("Authorization", "Bearer sk-x")))
+  assert(not list.contains(request_headers(d, ""), ("Authorization", "Bearer ")))
+  assert(not list.any(request_headers(d, ""), (p) => p.0 == "Authorization"))
+}
+
+test "the input estimate lowers the output cap to fit contextWindow" {
+  // UTF-8 bytes, not characters: one Japanese character is three bytes.
+  assert_eq(estimate_tokens(string.repeat("あ", 100)), 100)
+  assert_eq(estimate_tokens("abc"), 1)
+  assert_eq(cap_with_context(none, 16384, 50000), 16384)
+  assert_eq(cap_with_context(some(32768), 16384, 5000), 16384)
+  assert_eq(cap_with_context(some(32768), 16384, 15000), 13672)
+  // Little room left: never negative or zero.
+  assert_eq(cap_with_context(some(5000), 16384, 1200), 1)
+  assert_eq(cap_with_context(some(1000), 16384, 5000), 1)
+  // The body uses the same cap for its output-limit field.
+  let d = chat_def(", \"maxTokens\": 8192, \"contextWindow\": 8192", "api.example.com", "")
+  let japanese = [user_msg(string.repeat("あ", 1000))]
+  let estimate = estimate_messages(japanese, [])
+  assert(estimate >= 1000)
+  assert_eq(value.get_int(body_as(d, japanese, 16384, "off"), "max_completion_tokens"),
+    some(cap_with_context(some(8192), 8192, estimate)))
+  assert_eq(output_cap(chat_def("", "api.example.com", ""), 999999, [], []), CHAT_DEFAULT_MAX_TOKENS)
+  assert_eq(output_cap(chat_def("", "api.example.com", ""), 512, [], []), 512)
+}
+
+test "a definition's api picks its path and body, and its key is checked without a command" {
+  let ds = registry.definitions_of(registry.interpret(
+    "{\"providers\": {\"c\": {\"baseUrl\": \"https://p/v1/\", \"api\": \"openai-completions\", " +
+    "\"apiKey\": \"$COMIDE_DIRECT_NO_KEY_987\", \"models\": [{\"id\": \"c\"}]}, " +
+    "\"r\": {\"baseUrl\": \"https://p/v1/\", \"apiKey\": \"$COMIDE_DIRECT_KEY\", " +
+    "\"models\": [{\"id\": \"r\", \"api\": \"openai-responses\"}]}}}"))
+  let c = registry.find(ds, "c/c") ?? registry.d0()
+  let r = registry.find(ds, "r/r") ?? registry.d0()
+  assert_eq(endpoint_of(c), "https://p/v1/chat/completions")
+  assert_eq(endpoint_of(r), "https://p/v1/responses")
+  let cb = json.parse(body_for(c, [user_msg("hi")], [], 1024, "medium")) ?? value.null()
+  assert(option.is_some(value.get(cb, "messages")))
+  let rb = json.parse(body_for(r, [user_msg("hi")], [], 1024, "medium")) ?? value.null()
+  assert_eq(value.get_string(rb, "model"), some("r"))
+  assert(option.is_some(value.get(rb, "input")))
+  assert(result.is_err(check(c)))
+  let saved = env.get("COMIDE_DIRECT_KEY") ?? ""
+  env.set("COMIDE_DIRECT_KEY", "example")!
+  assert(result.is_ok(check(r)))
+  env.set("COMIDE_DIRECT_KEY", saved)!
+}

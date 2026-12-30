@@ -38,6 +38,42 @@ let BODY_OPEN = "<<<BODY "
 let BODY_CLOSE = ">>>BODY "
 let BODY_REF = "@body:"
 
+// The start line, end line and name of a text block, shared by `bodies_in` (the
+// confirmed reading) and `partial_answer` (what may be shown before the reply ends).
+fn body_open_name(line: String) -> String? =
+  option.map(string.strip_prefix(line, BODY_OPEN), (n) => string.trim(n))
+
+fn body_closed(line: String, name: String) -> Bool = string.trim(line) == BODY_CLOSE + name
+
+// Whether a line that has not ended with a newline could still grow into a closing line.
+fn maybe_body_close(line: String) -> Bool = {
+  let t = string.trim(line)
+  string.starts_with(BODY_CLOSE, t) or string.starts_with(t, BODY_CLOSE)
+}
+
+// Mask the decoded strings of a parsed value while keeping its shape: an object stays
+// an object, an array stays an array, and a primitive that carries a credential becomes
+// the hidden text rather than leaking as a number or a boolean (C-1).
+pub fn masked_value(v: Value, mask: (String) -> String) -> Value =
+  match value.as_string(v) {
+    ok(s) => value.string(mask(s)),
+    err(_) => match value.as_object(v) {
+      ok(rows) => value.object(list.map(rows, (r) => (mask(r.0), masked_value(r.1, mask)))),
+      err(_) => match value.as_array(v) {
+        ok(xs) => value.array(list.map(xs, (x) => masked_value(x, mask))),
+        err(_) => {
+          let rendered = json.stringify(v)
+          let hidden = mask(rendered)
+          if hidden != rendered then value.string(hidden) else v
+        },
+      },
+    },
+  }
+
+// The two published parts of a written reply: the parsed, masked `Said` used for
+// display and execution, and the body to keep in the record (C-1).
+type Written = { said: Result[Said, String], record: String }
+
 // A reply as the object's part and the texts after it, by name. Each text ends with a
 // newline, as a file does. `whole`: the reply was not cut off, so a last text with no
 // closing line runs to the reply's end (the model forgets the line; seen twice in one
@@ -48,20 +84,32 @@ let BODY_REF = "@body:"
 // did so fifteen times running, meaning each time to go on. Asked for the texts first, it
 // wrote them. The object is looked for before the first text, and after the texts only
 // when it is not there.
-fn bodies_in(text: String, whole: Bool) -> Result[(String, List[(String, String)]), String] = {
+// The part of a reply that holds the control object, by the same marker lines as the
+// texts themselves. Texts may come before the object, so their lines are left out.
+fn object_part(text: String) -> String = {
   var head: List[String] = []
   var tail: List[String] = []
+  var name = ""
+  var began = false
+  for l in string.split(text, "\n") {
+    if name == "" then match body_open_name(l) {
+      some(n) => { name = n; began = true },
+      none => if not began then list.push(head, l) else list.push(tail, l),
+    } else if body_closed(l, name) then name = ""
+  }
+  let first = list.join(head, "\n")
+  if string.contains(first, "{") then first else list.join(tail, "\n")
+}
+
+fn bodies_in(text: String, whole: Bool) -> Result[(String, List[(String, String)]), String] = {
   var found: List[(String, String)] = []
   var name = ""
   var lines: List[String] = []
-  var began = false
   for l in string.split(text, "\n") {
-    if name == "" then {
-      match string.strip_prefix(l, BODY_OPEN) {
-        some(n) => { name = string.trim(n); began = true; lines = [] },
-        none => if not began then list.push(head, l) else list.push(tail, l),
-      }
-    } else if string.trim(l) == BODY_CLOSE + name then {
+    if name == "" then match body_open_name(l) {
+      some(n) => { name = n; lines = [] },
+      none => (),
+    } else if body_closed(l, name) then {
       list.push(found, (name, list.join(lines, "\n") + "\n"))
       name = ""
     } else list.push(lines, l)
@@ -69,8 +117,7 @@ fn bodies_in(text: String, whole: Bool) -> Result[(String, List[(String, String)
   if name != "" and not whole then err("the text " + name + " has no closing line (" + BODY_CLOSE + name + ")")
   else {
     if name != "" then list.push(found, (name, string.trim_end(list.join(lines, "\n")) + "\n")) else ()
-    let first = list.join(head, "\n")
-    ok((if string.contains(first, "{") then first else list.join(tail, "\n"), found))
+    ok((object_part(text), found))
   }
 }
 
@@ -143,6 +190,19 @@ fn read(text: String) -> Result[Said, String] = read_with(text, false)
 // `tools`: whether an order may name a tool (the conversation) or not (an errand).
 fn read_with(text: String, tools: Bool) -> Result[Said, String] = read_reply(text, tools, false)
 
+// One parse of the control object, with its body references resolved.
+fn said_of(d: Value, bodies: List[(String, String)], tools: Bool) -> Result[Said, String] =
+  if not list.any(FIELDS, (k) => option.is_some(value.get(d, k))) then err(if tools then NO_FIELDS_TOOLS else NO_FIELDS)
+  else {
+    let orders = list.map(value.get_array(d, "commands") ?? [], (c) => order_of(c, bodies))
+    let empty = list.filter(orders, (o) => string.trim(o.command) == "" and o.job <= 0 and not (tools and o.tool != ""))
+    let unnamed = list.fold(value.get_array(d, "commands") ?? [], [], (names, c) => names + missing(c, bodies))
+    if not list.is_empty(empty) then err(if tools then "a command has none of \"command\", \"job\" and \"tool\"" else "a command has neither \"command\" nor \"job\"")
+    else if not list.is_empty(unnamed) then err("a command names a text " + NOT_WRITTEN + ": " + list.join(list.map(unnamed, (n) => BODY_REF + n), ", "))
+    else ok(Said { analysis: value.as_string(filled(value.get(d, "analysis") ?? value.string(""), bodies)) ?? "", plan: value.get_string(d, "plan") ?? "",
+      orders: orders, complete: value.get_bool(d, "task_complete") ?? false })
+  }
+
 // `whole`: the model ended the reply itself (it was not cut off at the output limit).
 fn read_reply(text: String, tools: Bool, whole: Bool) -> Result[Said, String] = match bodies_in(text, whole) {
   err(e) => err(e),
@@ -150,18 +210,281 @@ fn read_reply(text: String, tools: Bool, whole: Bool) -> Result[Said, String] = 
     none => err("there is no JSON object in the reply"),
     some(body) => match json.parse(body) {
       err(e) => err("the reply is not valid JSON: " + e),
-      ok(d) => if not list.any(FIELDS, (k) => option.is_some(value.get(d, k))) then err(if tools then NO_FIELDS_TOOLS else NO_FIELDS)
-      else {
-        let orders = list.map(value.get_array(d, "commands") ?? [], (c) => order_of(c, parts.1))
-        let empty = list.filter(orders, (o) => string.trim(o.command) == "" and o.job <= 0 and not (tools and o.tool != ""))
-        let unnamed = list.fold(value.get_array(d, "commands") ?? [], [], (names, c) => names + missing(c, parts.1))
-        if not list.is_empty(empty) then err(if tools then "a command has none of \"command\", \"job\" and \"tool\"" else "a command has neither \"command\" nor \"job\"")
-        else if not list.is_empty(unnamed) then err("a command names a text " + NOT_WRITTEN + ": " + list.join(list.map(unnamed, (n) => BODY_REF + n), ", "))
-        else ok(Said { analysis: value.as_string(filled(value.get(d, "analysis") ?? value.string(""), parts.1)) ?? "", plan: value.get_string(d, "plan") ?? "",
-          orders: orders, complete: value.get_bool(d, "task_complete") ?? false })
-      },
+      ok(d) => said_of(d, parts.1, tools),
     },
   },
+}
+
+// ── The one parse and mask of a written reply (C-1) ──
+
+fn mask_said(s: Said, mask: (String) -> String) -> Said = Said {
+  analysis: mask(s.analysis),
+  plan: mask(s.plan),
+  orders: list.map(s.orders, (o) => Order { command: mask(o.command), job: o.job, wait_s: o.wait_s, stop: o.stop,
+    tool: mask(o.tool), args: match json.parse(o.args) {
+      ok(v) => json.stringify(masked_value(v, mask)),
+      err(_) => mask(o.args),
+    } }),
+  complete: s.complete,
+}
+
+fn said_shown(s: Said) -> String = json.stringify(value.object([
+  ("analysis", value.string(s.analysis)), ("plan", value.string(s.plan)),
+  ("commands", value.array(list.map(s.orders, (o) => value.object([
+    ("command", value.string(o.command)), ("tool", value.string(o.tool)), ("args", value.string(o.args)),
+  ])))),
+]))
+
+fn has_secret(text: String, obj: String, mask: (String) -> String) -> Bool =
+  if mask(text) != text then true
+  else match object_in(obj) {
+    none => false,
+    some(body) => match json.parse(body) {
+      err(_) => false,
+      ok(v) => { let rendered = json.stringify(v); mask(rendered) != rendered },
+    },
+  }
+
+fn fresh_name(n: Int, taken: List[String]) -> String = {
+  let name = "b" + int.to_string(n)
+  if list.contains(taken, name) then fresh_name(n + 1, taken) else name
+}
+
+// A string that begins with `@body:` must be kept as a reference in the record, with its
+// own text block, so /export and a resumed conversation read it back as that string and
+// not as an unresolved reference (C-1).
+fn rewrite_value(v: Value, taken: List[String], next: Int) -> (Value, List[(String, String)], Int) =
+  match value.as_string(v) {
+    ok(s) => if string.starts_with(s, BODY_REF) then {
+      let name = fresh_name(next, taken)
+      (value.string(BODY_REF + name), [(name, s)], next + 1)
+    } else (v, [], next),
+    err(_) => match value.as_object(v) {
+      ok(rows) => {
+        var fields: List[(String, Value)] = []
+        var bodies: List[(String, String)] = []
+        var n = next
+        for r in rows {
+          let one = rewrite_value(r.1, taken, n)
+          list.push(fields, (r.0, one.0))
+          bodies = bodies + one.1
+          n = one.2
+        }
+        (value.object(fields), bodies, n)
+      },
+      err(_) => match value.as_array(v) {
+        ok(xs) => {
+          var items: List[Value] = []
+          var bodies: List[(String, String)] = []
+          var n = next
+          for x in xs {
+            let one = rewrite_value(x, taken, n)
+            list.push(items, one.0)
+            bodies = bodies + one.1
+            n = one.2
+          }
+          (value.array(items), bodies, n)
+        },
+        err(_) => (v, [], next),
+      },
+    },
+  }
+
+fn record_said(s: Said, taken: List[String]) -> String = {
+  let doc = value.object([
+    ("analysis", value.string(s.analysis)),
+    ("plan", value.string(s.plan)),
+    ("task_complete", value.bool(s.complete)),
+    ("commands", value.array(list.map(s.orders, (o) => value.object([
+      ("command", value.string(o.command)),
+      ("job", value.int(o.job)),
+      ("wait_s", value.int(o.wait_s)),
+      ("stop", value.bool(o.stop)),
+      ("tool", value.string(o.tool)),
+      ("args", json.parse(o.args) ?? value.string(o.args)),
+    ])))),
+  ])
+  let (rewritten, bodies, _) = rewrite_value(doc, taken, 0)
+  let blocks = list.fold(bodies, "", (acc, b) => acc + BODY_OPEN + b.0 + "\n" + b.1
+    + (if string.ends_with(b.1, "\n") then "" else "\n") + BODY_CLOSE + b.0 + "\n")
+  json.stringify(rewritten) + "\n" + blocks
+}
+
+// Parse the original response once, resolve references, mask every published value and
+// error, and build the record body by the rules of C-1. Neither the conversation nor an
+// errand ever parses the record back as a control object.
+pub fn written_reply(text: String, mask: (String) -> String, whole: Bool, tools: Bool) -> Written =
+  match bodies_in(text, whole) {
+    err(e) => Written { said: err(mask(e)), record: mask(text) },
+    ok(parts) => match object_in(parts.0) {
+      none => Written { said: err(mask("there is no JSON object in the reply")), record: mask(text) },
+      some(body) => match json.parse(body) {
+        err(e) => Written { said: err(mask("the reply is not valid JSON: " + e)), record: mask(text) },
+        ok(d) => match said_of(d, parts.1, tools) {
+          err(e) => Written { said: err(mask(e)), record: mask(text) },
+          ok(raw) => {
+            let hidden = mask_said(raw, mask)
+            let dirty = has_secret(text, parts.0, mask) or mask(said_shown(raw)) != said_shown(raw)
+            let record = if dirty then record_said(hidden, list.map(parts.1, (b) => b.0)) else text
+            Written { said: ok(hidden), record: record }
+          },
+        },
+      },
+    },
+  }
+
+// ── Partial answer for the streaming display ──
+
+// Whether `at` is the opening quote of a top-level key in the control object, not a key
+// inside a string value or a nested object (C-4).
+fn at_top_key(text: String, at: Int) -> Bool = {
+  var depth = 0
+  var quoted = false
+  var escape = false
+  var i = 0
+  while i < at {
+    let c = string.slice(text, i, i + 1)
+    if quoted then {
+      if escape then escape = false
+      else if c == "\\" then escape = true
+      else if c == "\"" then quoted = false
+    } else if c == "\"" then quoted = true
+    else if c == "{" or c == "[" then depth = depth + 1
+    else if c == "}" or c == "]" then depth = depth - 1
+    i = i + 1
+  }
+  depth == 1 and not quoted
+}
+
+fn hex_digit(c: String) -> Int = match c {
+  "0" => 0, "1" => 1, "2" => 2, "3" => 3, "4" => 4, "5" => 5, "6" => 6, "7" => 7,
+  "8" => 8, "9" => 9, "a" => 10, "b" => 11, "c" => 12, "d" => 13, "e" => 14, "f" => 15,
+  "A" => 10, "B" => 11, "C" => 12, "D" => 13, "E" => 14, "F" => 15,
+  _ => -1,
+}
+
+fn hex4(s: String) -> Int? =
+  if string.len(s) != 4 then none
+  else {
+    let a = hex_digit(string.slice(s, 0, 1))
+    let b = hex_digit(string.slice(s, 1, 2))
+    let c = hex_digit(string.slice(s, 2, 3))
+    let d = hex_digit(string.slice(s, 3, 4))
+    if a < 0 or b < 0 or c < 0 or d < 0 then none else some(a * 4096 + b * 256 + c * 16 + d)
+  }
+
+fn simple_escape(c: String) -> Bool = match c {
+  "\"" => true, "\\" => true, "/" => true, "b" => true, "f" => true, "n" => true, "r" => true, "t" => true,
+  _ => false,
+}
+
+// The length of the prefix of a JSON string's content that can be decoded by json.parse,
+// and whether its closing quote has arrived. An unfinished escape, a lone surrogate or a
+// high surrogate awaiting its low partner is held back (C-4).
+fn safe_string_prefix(rest: String) -> (Int, Bool) = {
+  let n = string.len(rest)
+  var i = 0
+  var safe = 0
+  var closed = false
+  while i < n and not closed {
+    let c = string.slice(rest, i, i + 1)
+    if c == "\"" then { closed = true; safe = i; i = n }
+    else if c == "\\" then {
+      let esc = string.slice(rest, i + 1, i + 2)
+      if esc == "u" and i + 6 <= n then {
+        match hex4(string.slice(rest, i + 2, i + 6)) {
+          some(cp) => {
+            if cp >= 0xD800 and cp <= 0xDBFF then {
+              if i + 12 <= n and string.slice(rest, i + 6, i + 8) == "\\u" then {
+                match hex4(string.slice(rest, i + 8, i + 12)) {
+                  some(lo) if lo >= 0xDC00 and lo <= 0xDFFF => { safe = i + 12; i = i + 12 },
+                  _ => { i = n },
+                }
+              } else { i = n }
+            } else if cp >= 0xDC00 and cp <= 0xDFFF then { i = n }
+            else { safe = i + 6; i = i + 6 }
+          },
+          none => { i = n },
+        }
+      }
+      else if simple_escape(esc) then { safe = i + 2; i = i + 2 }
+      else { i = n }
+    } else { i = i + 1; safe = i }
+  }
+  (safe, closed)
+}
+
+// The top-level `analysis` string as far as it has arrived, and whether its closing quote
+// has arrived. Decoding is json.parse's, not hand-written (C-4).
+fn analysis_value(text: String) -> (String, Bool) = {
+  let key = "\"analysis\""
+  let obj = object_part(text)
+  let n = string.len(obj)
+  var pos = 0
+  var out = ("", false)
+  while not out.1 and pos < n {
+    match string.index_of(string.drop(obj, pos), key) {
+      none => { pos = n },
+      some(i) => {
+        let at = pos + i
+        if at_top_key(obj, at) then {
+          let after = string.trim_start(string.drop(obj, at + string.len(key)))
+          if string.starts_with(after, ":") then {
+            let val = string.trim_start(string.drop(after, 1))
+            if string.starts_with(val, "\"") then {
+              let rest = string.drop(val, 1)
+              let (safe, closed) = safe_string_prefix(rest)
+              out = (match json.parse("\"" + string.take(rest, safe) + "\"") {
+                ok(v) => value.as_string(v) ?? "",
+                err(_) => "",
+              }, closed)
+            }
+          }
+        }
+        pos = at + 1
+      },
+    }
+  }
+  out
+}
+
+// The confirmed content of a `<<<BODY name` block, with the exact rules of `bodies_in`:
+// only a complete closing line ends it, and a trailing line that could still become one
+// is held back (C-4).
+fn partial_body(text: String, name: String) -> String = {
+  let lines = string.split(text, "\n")
+  let ended = string.ends_with(text, "\n")
+  let complete = if ended then lines else list.take(lines, int.max(0, list.len(lines) - 1))
+  let trailing = if ended then "" else list.last(lines) ?? ""
+  var out: List[String] = []
+  var began = false
+  var stopped = false
+  for l in complete {
+    if not began then match body_open_name(l) {
+      some(n) => if n == name then began = true else (),
+      none => (),
+    } else if not stopped then {
+      if body_closed(l, name) then stopped = true else list.push(out, l)
+    }
+  }
+  var body = list.join(out, "\n")
+  if not ended and not stopped and began and not maybe_body_close(trailing) then
+    body = body + (if list.is_empty(out) then trailing else "\n" + trailing)
+  else ()
+  if stopped then body + "\n" else body
+}
+
+// What may be shown while a written reply is still arriving: always a prefix of the
+// `analysis` that `read_reply` will confirm for the whole reply (C-4). A reference is
+// resolved only once the string is closed and its body has arrived, so a half-typed
+// `@bo` or an unresolved `@body:x` is never shown.
+pub fn partial_answer(text: String) -> String = {
+  let (val, closed) = analysis_value(text)
+  let out = if not closed and string.starts_with(BODY_REF, val) then ""
+    else if string.starts_with(val, BODY_REF) then
+      partial_body(text, string.trim(string.drop(val, string.len(BODY_REF))))
+    else val
+  string.trim_end(out)
 }
 
 // An order as the arguments shell.call takes.
@@ -244,6 +567,104 @@ test "an answer of several lines is a text after the object too" {
   let s = read_reply("{\"analysis\":\"@body:answer\",\"plan\":\"\",\"commands\":[],\"task_complete\":true}\n<<<BODY answer\nHere it is:\n\n    fn main() -> Unit = {\n      println(\"hi\")\n    }\n>>>BODY answer\n", true, true) ?? Said { analysis: "", plan: "", orders: [], complete: false }
   assert_eq(s.analysis, "Here it is:\n\n    fn main() -> Unit = {\n      println(\"hi\")\n    }\n")
   assert(s.complete)
+}
+
+// Every cut of a valid reply shows only a prefix of the confirmed analysis (C-4).
+fn prefixes_hold(full: String) -> Unit = {
+  let expected = read_reply(full, true, true) ?? Said { analysis: "NOT READ", plan: "", orders: [], complete: false }
+  assert(expected.analysis != "NOT READ")
+  let n = string.len(full)
+  var i = 0
+  while i <= n {
+    let got = partial_answer(string.take(full, i))
+    assert(string.starts_with(expected.analysis, got))
+    i = i + 1
+  }
+}
+
+test "the partial answer is always a prefix of the confirmed analysis (C-4)" {
+  prefixes_hold("{\"analysis\":\"\\u0041 then before finish\",\"plan\":\"p\",\"commands\":[],\"task_complete\":true}")
+  prefixes_hold("{\"analysis\":\"emoji \\uD83D\\uDE00 done\",\"plan\":\"p\",\"commands\":[],\"task_complete\":true}")
+  prefixes_hold("{\"analysis\":\"line1\\nline2 \\\"quoted\\\" end\",\"plan\":\"p\",\"commands\":[],\"task_complete\":true}")
+  prefixes_hold("{\"analysis\":\"Set notation: {a, b}\",\"plan\":\"p\",\"commands\":[],\"task_complete\":true}")
+  prefixes_hold("{\"analysis\":\"See @body:x in the docs\",\"plan\":\"p\",\"commands\":[],\"task_complete\":true}")
+  prefixes_hold("{\"plan\":\"p\",\"commands\":[{\"tool\":\"edit\",\"args\":{\"analysis\":\"inner\"}}],\"analysis\":\"outer answer\",\"task_complete\":true}")
+  prefixes_hold("{\"analysis\":\"\",\"plan\":\"p\",\"commands\":[],\"task_complete\":true}")
+  prefixes_hold("{\"analysis\":\"@body:answer\",\"commands\":[],\"task_complete\":true}\n<<<BODY  answer\nAlpha line\n>>>BODY answer\n")
+  prefixes_hold("<<<BODY a\nBody first line\n>>>BODY a\n{\"analysis\":\"@body:a\",\"commands\":[],\"task_complete\":true}")
+  prefixes_hold("{\"analysis\":\"@body:answer\",\"commands\":[],\"task_complete\":true}\n<<<BODY answer\nTail without close\n\n")
+  prefixes_hold("{\"analysis\":\"@body:answer\",\"commands\":[],\"task_complete\":true}\n<<<BODY answer\n>>>BO is not a close\nlast line\n>>>BODY answer\n")
+}
+
+test "confirmed characters appear as soon as they are complete (C-4)" {
+  assert_eq(partial_answer("{\"analysis\":\"\\u004"), "")
+  assert_eq(partial_answer("{\"analysis\":\"\\u0041"), "A")
+  assert_eq(partial_answer("{\"analysis\":\"\\u0041 then\""), "A then")
+  assert_eq(partial_answer("{\"analysis\":\"emoji \\uD83D\\uDE00"), "emoji \u{1F600}")
+  assert_eq(partial_answer("{\"analysis\":\"@bo"), "")
+  assert_eq(partial_answer("{\"analysis\":\"@body:a\"\n<<<BODY answer\nAlpha"), "")
+  assert_eq(partial_answer("{\"analysis\":\"@body:answer\",\"commands\":[],\"task_complete\":true}\n<<<BODY  answer\nAlpha"), "Alpha")
+  assert_eq(partial_answer("{\"analysis\":\"@body:answer\",\"commands\":[],\"task_complete\":true}\n<<<BODY  answer\nAlpha\n"), "Alpha")
+  assert_eq(partial_answer("{\"analysis\":\"See @body:x"), "See @body:x")
+}
+
+fn body_reply(body: String) -> String =
+  "{\"analysis\":\"a\",\"commands\":[{\"tool\":\"write\",\"args\":{\"path\":\"f.txt\",\"content\":\"@body:x\"}}],\"task_complete\":false}\n<<<BODY x\n" + body + ">>>BODY x\n"
+
+fn hide(secret: String) -> (String) -> String = (s) => string.replace(s, secret, "[hidden]")
+
+test "a body whose contents start with @body: survives the written record (C-1)" {
+  let reply = body_reply("@body:literal\nline two\n")
+  let w = written_reply(reply, (s) => s, true, true)
+  assert_eq(w.said, read_reply(reply, true, true))
+  assert_eq(w.record, reply)
+  assert_eq(read_reply(w.record, true, true), w.said)
+  let expected = (read_reply(reply, true, true) ?? Said { analysis: "", plan: "", orders: [], complete: true }).orders
+  assert(string.contains((list.get(expected, 0) ?? Order { command: "", job: 0, wait_s: 0, stop: false }).args, "@body:literal"))
+}
+
+test "a secret in a @body: file body is hidden in both Said and the record (C-1)" {
+  let reply = body_reply("@body:literal\nsk-secret\nline two\n")
+  let w = written_reply(reply, hide("sk-secret"), true, true)
+  let said = w.said ?? Said { analysis: "NO", plan: "", orders: [], complete: true }
+  assert_eq(list.len(said.orders), 1)
+  let args = (list.get(said.orders, 0) ?? Order { command: "", job: 0, wait_s: 0, stop: false }).args
+  assert(not string.contains(args, "sk-secret"))
+  assert(string.contains(args, "[hidden]"))
+  assert(not string.contains(w.record, "sk-secret"))
+  assert(string.contains(w.record, "@body:b0"))
+  assert_eq(read_reply(w.record, true, true), ok(said))
+}
+
+test "a JSON-escaped secret does not remain in Said or the record (C-1)" {
+  let reply = "{\"analysis\":\"key \\u0073k-secret here\",\"commands\":[{\"tool\":\"write\",\"args\":{\"content\":\"\\u0073k-secret\"}}],\"task_complete\":false}"
+  let w = written_reply(reply, hide("sk-secret"), true, true)
+  let said = w.said ?? Said { analysis: "NO", plan: "", orders: [], complete: true }
+  assert_eq(said.analysis, "key [hidden] here")
+  assert(not string.contains((list.get(said.orders, 0) ?? Order { command: "", job: 0, wait_s: 0, stop: false }).args, "sk-secret"))
+  assert(not string.contains(w.record, "sk-secret"))
+  assert(not string.contains(w.record, "\\u0073k-secret"))
+  assert_eq(read_reply(w.record, true, true), ok(said))
+}
+
+test "a secret equal to a control key or body name still reads back (C-1)" {
+  let reply = body_reply("the word analysis here\n")
+  let w = written_reply(reply, hide("analysis"), true, true)
+  let said = w.said ?? Said { analysis: "NO", plan: "", orders: [], complete: true }
+  assert_eq(said.analysis, "a")
+  assert(string.contains((list.get(said.orders, 0) ?? Order { command: "", job: 0, wait_s: 0, stop: false }).args, "the word [hidden] here"))
+  assert_eq(read_reply(w.record, true, true), ok(said))
+  let w2 = written_reply(reply, hide("x"), true, true)
+  let said2 = w2.said ?? Said { analysis: "NO", plan: "", orders: [], complete: true }
+  assert_eq(read_reply(w2.record, true, true), ok(said2))
+}
+
+test "a response with no secret keeps its body verbatim, and a cut body is still an error" {
+  let reply = body_reply("plain body\n")
+  assert_eq(written_reply(reply, hide("sk-secret"), true, true).record, reply)
+  let cut = "{\"commands\":[{\"command\":\"@body:x\"}]}\n<<<BODY x\nplain body\n"
+  assert_eq(written_reply(cut, (s) => s, false, true).said,
+    err("the text x has no closing line (>>>BODY x)"))
 }
 
 test "complete twice in a row ends it; once is asked about" {

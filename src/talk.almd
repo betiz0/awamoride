@@ -16,33 +16,42 @@
 // WebAssembly path. What can be tested is in exchange.almd.
 
 import almai.live as live
-import almai.core as core
 import env
 import fs
 import json
+import self.direct
 import self.exchange
+import self.model
+import self.said
 
 let EFFORT = ""
 let LIMITS = live.Limits { total_s: 1800, idle_s: 300 }
 let WAIT_MAX_MS = 1830000
 let TRIES = 4
 
-effect fn once(model: String, messages: List[Value], tools: List[Value], max_tokens: Int) -> Result[exchange.Reply, String] =
-  match live.start(live.Request { model: model, messages: messages, tools: tools, max_tokens: max_tokens, effort: EFFORT }, LIMITS) {
-    err(e) => err(core.error_text(e)),
-    ok(p) => {
+// One errand call through the same dispatch as a conversation (Decision 1, S-3), with
+// errand's own longer limits, no persistent legacy session and no effort on a legacy
+// model (Decision 5, C-16).
+effect fn once(n: Int, spec: String, messages: List[Value], tools: List[Value], max_tokens: Int, effort: String) -> Result[exchange.Reply, String] =
+  match model.start_errand(LIMITS, spec, messages, tools, max_tokens, effort, n) {
+    err(e) => err(e),
+    ok(c) => {
       let t0 = datetime.now_ms()
-      while not live.is_done(p)! and datetime.now_ms() - t0 <= WAIT_MAX_MS { env.sleep_ms(100) }
-      if not live.is_done(p)! then { live.cancel(p)!; err("request timeout: no complete answer within 1830s") }
-      else match live.finish(p) {
-        err(e) => err(core.error_text(e)),
+      while not model.is_done(c)! and datetime.now_ms() - t0 <= WAIT_MAX_MS { env.sleep_ms(100) }
+      if not model.is_done(c)! then { model.abandon(c)!; err("request timeout: no complete answer within 1830s") }
+      else match model.settle(c, []) {
+        err(e) => err(e),
         ok(r) => ok(exchange.Reply { content: r.content, reasoning: r.reasoning,
-          calls: list.map(r.calls, (c) => exchange.Call { id: c.id, name: c.name, arguments: c.arguments }),
-          finish: core.finish_name(r.finish), usd: r.cost.usd, input: core.count(r.usage.input),
-          cached: core.count(r.usage.cache_read), output: core.count(r.usage.output) }),
+          calls: list.map(r.calls, (x) => exchange.Call { id: x.id, name: x.name, arguments: x.arguments }),
+          finish: r.finish, usd: r.cost_usd, input: r.input_tokens, cached: r.cached_tokens,
+          output: r.output_tokens }),
       }
     },
   }
+
+// The written-loop result: the record body and the parsed, masked `Said` from the same
+// single parse. `errand.almd` never reads the record back as a control object (C-1).
+type Written = { reply: exchange.Reply, said: Result[said.Said, String] }
 
 effect fn stand_in(dir: String, n: Int, model: String, messages: List[Value], tools: List[Value], max_tokens: Int) -> Result[exchange.Reply, String] = {
   fs.write_text(dir + "/request-" + int.to_string(n) + ".json", json.stringify(exchange.request(model, messages, tools, max_tokens, EFFORT)))!
@@ -52,19 +61,73 @@ effect fn stand_in(dir: String, n: Int, model: String, messages: List[Value], to
   }
 }
 
-effect fn tried(attempt: Int, model: String, messages: List[Value], tools: List[Value], max_tokens: Int) -> Result[exchange.Reply, String] =
-  match once(model, messages, tools, max_tokens) {
+effect fn tried(attempt: Int, model: String, messages: List[Value], tools: List[Value], max_tokens: Int, effort: String) -> Result[exchange.Reply, String] =
+  match once(attempt, model, messages, tools, max_tokens, effort) {
     ok(r) => ok(r),
     err(e) => if attempt < TRIES and exchange.passing(e) then {
       eprintln("  the model call failed (" + string.take(e, 160) + "); trying again")
       env.sleep_ms(5000 * attempt)
-      tried(attempt + 1, model, messages, tools, max_tokens)
+      tried(attempt + 1, model, messages, tools, max_tokens, effort)
     } else err(e),
   }
 
-// Call `n` of a run, tried again when the failure is one that passes.
-effect fn ask(n: Int, model: String, messages: List[Value], tools: List[Value], max_tokens: Int) -> Result[exchange.Reply, String] = {
+// Call `n` of a run, tried again when the failure is one that passes. `effort` is only
+// used for a defined model: a legacy name sends nothing (Decision 5).
+effect fn ask(n: Int, model: String, messages: List[Value], tools: List[Value], max_tokens: Int, effort: String) -> Result[exchange.Reply, String] = {
   let dir = string.trim(env.get("COMIDE_FAKE") ?? "")
   if dir != "" then stand_in(dir, n, model, messages, tools, max_tokens)
-  else tried(1, model, messages, tools, max_tokens)
+  else tried(1, model, messages, tools, max_tokens, effort)
+}
+
+// ── The written loop's one-parse boundary (C-1) ──
+
+effect fn stand_in_written(dir: String, n: Int, spec: String, messages: List[Value], tools: List[Value], max_tokens: Int) -> Result[Written, String] = {
+  fs.write_text(dir + "/request-" + int.to_string(n) + ".json", json.stringify(exchange.request(spec, messages, tools, max_tokens, EFFORT)))!
+  match fs.read_text(dir + "/reply-" + int.to_string(n) + ".json") {
+    err(_) => err("the stand-in has no reply-" + int.to_string(n) + ".json"),
+    ok(text) => match exchange.written_reply(text) {
+      err(e) => err(e),
+      ok(r) => {
+        let w = said.written_reply(r.content, (s) => s, false, false)
+        ok(Written { reply: { ...r, content: w.record }, said: w.said })
+      },
+    },
+  }
+}
+
+effect fn once_written(n: Int, spec: String, messages: List[Value], tools: List[Value], max_tokens: Int, effort: String) -> Result[Written, String] =
+  match model.start_errand(LIMITS, spec, messages, tools, max_tokens, effort, n) {
+    err(e) => err(e),
+    ok(c) => {
+      let t0 = datetime.now_ms()
+      while not model.is_done(c)! and datetime.now_ms() - t0 <= WAIT_MAX_MS { env.sleep_ms(100) }
+      if not model.is_done(c)! then { model.abandon(c)!; err("request timeout: no complete answer within 1830s") }
+      else match model.settle_written(c, []) {
+        err(e) => err(e),
+        ok(r) => {
+          let mask = (s: String) => direct.masked(s, model.secrets_of(c))
+          let w = said.written_reply(r.content, mask, false, false)
+          ok(Written { reply: exchange.Reply { content: w.record, reasoning: r.reasoning,
+            calls: list.map(r.calls, (x) => exchange.Call { id: x.id, name: x.name, arguments: x.arguments }),
+            finish: r.finish, usd: r.cost_usd, input: r.input_tokens, cached: r.cached_tokens,
+            output: r.output_tokens }, said: w.said })
+        },
+      }
+    },
+  }
+
+effect fn tried_written(attempt: Int, model: String, messages: List[Value], tools: List[Value], max_tokens: Int, effort: String) -> Result[Written, String] =
+  match once_written(attempt, model, messages, tools, max_tokens, effort) {
+    ok(r) => ok(r),
+    err(e) => if attempt < TRIES and exchange.passing(e) then {
+      eprintln("  the model call failed (" + string.take(e, 160) + "); trying again")
+      env.sleep_ms(5000 * attempt)
+      tried_written(attempt + 1, model, messages, tools, max_tokens, effort)
+    } else err(e),
+  }
+
+effect fn ask_written(n: Int, model: String, messages: List[Value], tools: List[Value], max_tokens: Int, effort: String) -> Result[Written, String] = {
+  let dir = string.trim(env.get("COMIDE_FAKE") ?? "")
+  if dir != "" then stand_in_written(dir, n, model, messages, tools, max_tokens)
+  else tried_written(1, model, messages, tools, max_tokens, effort)
 }

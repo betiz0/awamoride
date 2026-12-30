@@ -15,14 +15,33 @@
 import almai.live as live
 import almai.core as core
 import env
+import self.direct as direct
+import self.registry as registry
 
 // `arguments` is the JSON text the model wrote, parsed only when the tool runs, so a
 // malformed one can be answered as a tool error the model reads, not a crash.
 type ToolCall = { id: String, name: String, arguments: String }
 type Reply = { content: String, reasoning: String, calls: List[ToolCall], finish: String,
-  cost_usd: Float, input_tokens: Int, cached_tokens: Int, output_tokens: Int, ms: Int }
+  cost_usd: Float, input_tokens: Int, cached_tokens: Int, output_tokens: Int, ms: Int,
+  // The thinking level actually sent in this call, for the conversation record (C-13).
+  effort: String }
 
-type Call = { pending: live.Pending }
+// A call is either a legacy almai.live one or one sent directly from models.json
+// (Decision 1), together with the level actually sent (C-13).
+type Route = | Legacy(live.Pending) | Defined(direct.Call)
+type Call = { route: Route, effort: String, secrets: List[String] = [] }
+
+// Only a Responses call streams the answer as it is written (C-19).
+fn is_responses(c: Call) -> Bool = match c.route {
+  Defined(d) => d.api == "openai-responses",
+  Legacy(_) => false,
+}
+
+// The number of the step this call belongs to, for ids unique in the conversation history.
+fn call_step(c: Call) -> Int = match c.route {
+  Defined(d) => d.step,
+  Legacy(_) => 0,
+}
 
 // How long one call may take in all, and how long it may send nothing. A model run on the
 // person's own machine can read a long conversation for minutes before its first word.
@@ -40,61 +59,241 @@ effect fn limits() -> live.Limits = live.Limits {
 // limit, which ends it first and says why.
 effect fn wait_max_s() -> Int = limits()!.total_s + 30
 
-// Where a model id goes, checked at start and on /model: a missing key is one line.
-effect fn endpoint_of(model: String) -> Result[Unit, String] = {
-  let _ = live.endpoint(model)!
-  ok(())
+// The definitions read now, with the file's diagnostic kept (Decision 2, C-7).
+// A broken models.json must not silently turn a `provider/id` into a legacy name.
+effect fn definitions_now() -> Result[List[registry.Definition], String] = {
+  let file = registry.read()!
+  match file.problem {
+    "" => ok(file.definitions),
+    e => err(e),
+  }
 }
 
-fn effort_or_default(model: String, asked: String) -> String =
-  if asked != "" then asked
-  else if (live.split_model(model)).0 == "cf" then "low"
-  else ""
+// The definition behind a `provider/id` in a given read; none means the legacy path
+// (Decision 2, 3). Only a name on the defined route gets the file's read error; legacy
+// names still work when models.json is broken (spec: ファイルが壊れている, C-7).
+effect fn definition_in(read: registry.Read, model: String) -> Result[registry.Definition?, String] =
+  if read.problem == "" then ok(registry.find(read.definitions, model))
+  else if registry.is_defined_spec(model) and not legacy_ok(model)! then err(read.problem)
+  else ok(none)
+
+effect fn definition_of(model: String) -> Result[registry.Definition?, String] =
+  definition_in(registry.read()!, model)
+
+// Whether the legacy almai route can serve a name at all: a broken models.json must
+// never stop a legacy name whose id happens to contain `/` (C-7, Decision 3).
+effect fn legacy_ok(model: String) -> Bool = result.is_ok(live.endpoint(model))
+
+// Where a model id goes, checked at start and on /model: a missing key is one line.
+effect fn endpoint_of(model: String) -> Result[Unit, String] = match definition_of(model) {
+  err(e) => err(e),
+  ok(some(d)) => direct.check(d),
+  ok(none) => { let _ = live.endpoint(model)!; ok(()) },
+}
+
+// The models of the person's file that can be used now: a supported api and credentials
+// that are present. Checking a credential only looks for an env variable and never runs a
+// command (Decision 8); --list-models uses this without calling any model.
+effect fn available() -> List[registry.Definition] =
+  list.filter(registry.definitions()!, (d) => d.problem == "" and result.is_ok(direct.check(d)))
+
+effect fn list_names() -> List[String] = list.map(available()!, registry.spec_of)
+
+// Each defined model with why it cannot be chosen right now ("" when it can), for
+// /model's list. Checking a credential never runs a command (Decision 8).
+effect fn choices() -> List[(registry.Definition, String)] =
+  list.map(registry.definitions()!, (d) => (d, match direct.check(d) { ok(_) => "", err(e) => e }))
+
+// The levels /thinking may offer for a model (Decision 5).
+effect fn levels(model: String) -> List[String] = match definition_of(model) {
+  ok(some(d)) => registry.available_levels(d),
+  _ => registry.LEVELS,
+}
+
+// What a run starts with: --model, the resumed conversation, the saved default, cf:glm-5.3
+// (Decision 12, 13). Each candidate is checked before it is chosen, without running a
+// credential command, so a note is shown once and never repeated on every call.
+effect fn starting(flag_model: String, flag_effort: String, taken: String, taken_effort: String,
+    defaults: registry.Defaults) -> Result[registry.Startup, String] = {
+  let ok_ = (spec: String) => result.is_ok(endpoint_of(spec))
+  let why = (spec: String) => match endpoint_of(spec) { ok(_) => "", err(e) => e }
+  registry.start_with(registry.definitions()!, defaults, taken, taken_effort, flag_model, flag_effort, ok_, why)
+}
+
+// The model and level to go on with when /resume picks an earlier conversation. The
+// model and the level are decided separately, as at startup: a flag written for one does
+// not discard the other (spec: 再開した会話のモデル, C-12).
+effect fn for_resume(kept_model: String, kept_effort: String, flag_model: Bool, flag_effort: Bool,
+    current_model: String, current_effort: String) -> (String, String, String) = {
+  var problem = ""
+  var taken_usable = false
+  // Whether the recorded model can be used is independent of `--model`, so `--model`
+  // alone never drops the recorded thinking level (C-12).
+  if kept_model != "" then match endpoint_of(kept_model) {
+    err(e) => if not flag_model then
+      problem = "cannot use the model " + kept_model + " of that conversation (" + e + "); keeping " + current_model,
+    ok(_) => { taken_usable = true },
+  }
+  let chosen = if not flag_model and taken_usable then kept_model else current_model
+  // When we go on with the recorded model itself, a record without a level follows that
+  // model's own default, not the level saved for the conversation we came from (C-21).
+  let otherwise = if taken_usable and chosen == kept_model then "" else current_effort
+  let eff = registry.effort_for(registry.definitions()!, (registry.load_settings()!).defaults,
+    chosen, if flag_effort then current_effort else "", kept_model, kept_effort, taken_usable, otherwise)
+  (chosen, eff, problem)
+}
+
+// The level sent to a defined model is one of the levels it can take; legacy names keep
+// their old rule (Decision 5).
+fn level_of(defined: registry.Definition?, model: String, asked: String) -> String =
+  match defined {
+    some(d) => registry.level_for(d, asked),
+    none => if asked != "" then asked
+      else if (live.split_model(model)).0 == "cf" then "low"
+      else "",
+  }
+
+// `effort_from` uses one read shared with the send (C-5).
+effect fn effort_from(read: registry.Read, model: String, asked: String) -> Result[String, String] =
+  match definition_in(read, model) {
+    err(e) => err(e),
+    ok(d) => ok(level_of(d, model, asked)),
+  }
+
+effect fn effort_or_default(model: String, asked: String) -> String =
+  match definition_of(model) {
+    err(_) => level_of(none, model, asked),
+    ok(d) => level_of(d, model, asked),
+  }
 
 // Failures go back as almai.core's words for them ("status 429: ...", "transport: ..."),
 // which the loop's retry reads.
-// `effort` is sent as it is given, "" sending none.
-effect fn start(model: String, messages: List[Value], tools: List[Value], max_tokens: Int, effort: String, scratch: String) -> Result[Call, String] =
-  match live.start(live.Request { model: model, messages: messages, tools: tools, max_tokens: max_tokens,
-    effort: effort, session: scratch + "/claude-session.json" }, limits()!) {
-    ok(p) => ok(Call { pending: p }),
-    err(e) => err(core.error_text(e)),
+// `effort` is sent as it is given, "" sending none on the legacy path.
+// The shared dispatch after the actual legacy/defined choice: `session` and
+// `legacy_effort` let an errand keep the old non-persistent, effort-free legacy request
+// without guessing the route from the model's name (C-16, Decision 1, 5).
+effect fn start_for(lim: live.Limits, model: String, messages: List[Value], tools: List[Value],
+    max_tokens: Int, effort: String, session: String, legacy_effort: String, step: Int, oversize: Bool) -> Result[Call, String] =
+  match definition_of(model) {
+    err(e) => err(e),
+    ok(some(d)) => {
+      let level = registry.level_for(d, effort)
+      match direct.start_request(d, messages, tools, max_tokens, level, lim, step, oversize) {
+        ok(c) => ok(Call { route: Defined(c), effort: level, secrets: c.secrets }),
+        err(e) => err(e),
+      }
+    },
+    ok(none) => match live.start(live.Request { model: model, messages: messages, tools: tools,
+      max_tokens: max_tokens, effort: legacy_effort, session: session }, lim) {
+      ok(p) => ok(Call { route: Legacy(p), effort: legacy_effort, secrets: [] }),
+      err(e) => err(core.error_text(e)),
+    },
   }
 
-effect fn is_done(c: Call) -> Bool = live.is_done(c.pending)!
+// Start from the definition already read for this step, so the threshold, estimate and
+// send all use one read and one tool list (C-5).
+effect fn start_from(read: registry.Read, lim: live.Limits, model: String, messages: List[Value],
+    tools: List[Value], max_tokens: Int, effort: String, scratch: String, step: Int) -> Result[Call, String] =
+  match definition_in(read, model) {
+    err(e) => err(e),
+    ok(some(d)) => {
+      let level = registry.level_for(d, effort)
+      match direct.start_request(d, messages, tools, max_tokens, level, lim, step, false) {
+        ok(c) => ok(Call { route: Defined(c), effort: level, secrets: c.secrets }),
+        err(e) => err(e),
+      }
+    },
+    ok(none) => match live.start(live.Request { model: model, messages: messages, tools: tools,
+      max_tokens: max_tokens, effort: effort, session: scratch + "/claude-session.json" }, lim) {
+      ok(p) => ok(Call { route: Legacy(p), effort: effort, secrets: [] }),
+      err(e) => err(core.error_text(e)),
+    },
+  }
 
-effect fn text_so_far(c: Call) -> String = live.text_so_far(c.pending)!
+effect fn start_with(lim: live.Limits, model: String, messages: List[Value], tools: List[Value],
+    max_tokens: Int, effort: String, scratch: String, step: Int, oversize: Bool) -> Result[Call, String] =
+  start_for(lim, model, messages, tools, max_tokens, effort, scratch + "/claude-session.json", effort, step, oversize)
 
-effect fn abandon(c: Call) -> Unit = live.cancel(c.pending)!
+effect fn start_errand(lim: live.Limits, model: String, messages: List[Value], tools: List[Value],
+    max_tokens: Int, effort: String, step: Int) -> Result[Call, String] =
+  start_for(lim, model, messages, tools, max_tokens, effort, "", "", step, false)
+
+effect fn start(model: String, messages: List[Value], tools: List[Value], max_tokens: Int, effort: String, scratch: String, step: Int, oversize: Bool) -> Result[Call, String] =
+  start_with(limits()!, model, messages, tools, max_tokens, effort, scratch, step, oversize)
+
+effect fn start_turn(model: String, messages: List[Value], tools: List[Value], max_tokens: Int, effort: String, scratch: String, step: Int, oversize: Bool) -> Result[Call, String] =
+  start(model, messages, tools, max_tokens, effort, scratch, step, oversize)
+
+fn secrets_of(c: Call) -> List[String] = c.secrets
+
+effect fn is_done(c: Call) -> Bool = match c.route {
+  Legacy(p) => live.is_done(p)!,
+  Defined(d) => direct.is_done(d)!,
+}
+
+effect fn text_so_far(c: Call) -> String = match c.route {
+  Legacy(p) => live.text_so_far(p)!,
+  Defined(d) => direct.text_so_far(d)!,
+}
+
+// The same partial text masked at the display boundary: any full credential is replaced
+// and a split one is held back before a line reaches the screen (C-1).
+effect fn shown_text_so_far(c: Call) -> String =
+  direct.safe_partial(text_so_far(c)!, c.secrets, not is_responses(c))
+
+effect fn abandon(c: Call) -> Unit = match c.route {
+  Legacy(p) => live.cancel(p)!,
+  Defined(d) => direct.abandon(d)!,
+}
 
 // A request with no tools, waited for without showing it: the calls comide makes for
 // itself (a hand-over note), where there is nothing to stream to the person.
 let ASK_MAX_S = 600
 
-effect fn ask(model: String, messages: List[Value], max_tokens: Int, effort: String, scratch: String) -> Result[Reply, String] = {
-  let c = start(model, messages, [], max_tokens, effort, scratch)!
+effect fn ask_from(read: registry.Read, model: String, messages: List[Value], max_tokens: Int, effort: String, scratch: String, step: Int) -> Result[Reply, String] = {
+  let c = start_from(read, limits()!, model, messages, [], max_tokens, effort, scratch, step)!
   let t0 = datetime.now_ms()
   let most = int.max(ASK_MAX_S, if string.trim(env.get("COMIDE_CALL_TIMEOUT_S") ?? "") == "" then 0 else wait_max_s()!)
   while not is_done(c)! and datetime.now_ms() - t0 <= most * 1000 { env.sleep_ms(100) }
   if not is_done(c)! then { abandon(c)!; err("request timeout: no complete answer within " + int.to_string(most) + "s") }
-  else settle(c)
+  else settle(c, [])
 }
 
-effect fn settle(c: Call) -> Result[Reply, String] =
-  match live.finish(c.pending) {
+effect fn ask(model: String, messages: List[Value], max_tokens: Int, effort: String, scratch: String, step: Int) -> Result[Reply, String] =
+  ask_from(registry.read()!, model, messages, max_tokens, effort, scratch, step)
+
+effect fn settle_with(c: Call, used: List[String], written: Bool) -> Result[Reply, String] = match c.route {
+  Legacy(p) => match live.finish(p) {
     err(e) => err(core.error_text(e)),
     ok(r) => ok(Reply { content: r.content, reasoning: r.reasoning, calls: list.map(r.calls, (t) => ToolCall { id: t.id, name: t.name, arguments: t.arguments }),
       finish: core.finish_name(r.finish), cost_usd: r.cost.usd, input_tokens: core.count(r.usage.input), cached_tokens: core.count(r.usage.cache_read),
-      output_tokens: core.count(r.usage.output), ms: r.ms }),
-  }
+      output_tokens: core.count(r.usage.output), ms: r.ms, effort: c.effort }),
+  },
+  Defined(d) => {
+    let build = (r: direct.Reply) => ok(Reply { content: r.content, reasoning: r.reasoning,
+      calls: list.map(r.calls, (t) => ToolCall { id: t.id, name: t.name, arguments: t.arguments }),
+      finish: r.finish, cost_usd: r.usd, input_tokens: r.input_tokens, cached_tokens: r.cached_tokens,
+      output_tokens: r.output_tokens, ms: r.ms, effort: c.effort })
+    if written then match direct.finish_written(d, used) { err(e) => err(e), ok(r) => build(r) }
+    else match direct.finish(d, used) { err(e) => err(e), ok(r) => build(r) }
+  },
+}
+
+// The default settles with the content already masked (Decision 8, C-1).
+effect fn settle(c: Call, used: List[String]) -> Result[Reply, String] = settle_with(c, used, false)
+
+// Only the written loops of a conversation and an errand may get the content before body
+// references are resolved and masked. Reasoning, call ids and errors stay masked, and the
+// call's secrets travel with it for the caller's `said.written_reply` (C-1).
+effect fn settle_written(c: Call, used: List[String]) -> Result[Reply, String] = settle_with(c, used, true)
 
 test "an effort asked for goes to every provider, and low to Cloudflare when none is" {
-  assert_eq(effort_or_default("cf:glm-5.3", ""), "low")
-  assert_eq(effort_or_default("glm-5.3", ""), "low")
-  assert_eq(effort_or_default("openrouter:x/y", ""), "")
-  assert_eq(effort_or_default("claude", ""), "")
-  assert_eq(effort_or_default("cf:glm-5.3", "high"), "high")
-  assert_eq(effort_or_default("local:qwen", "xhigh"), "xhigh")
+  assert_eq(effort_or_default("cf:glm-5.3", "")!, "low")
+  assert_eq(effort_or_default("glm-5.3", "")!, "low")
+  assert_eq(effort_or_default("openrouter:x/y", "")!, "")
+  assert_eq(effort_or_default("claude", "")!, "")
+  assert_eq(effort_or_default("cf:glm-5.3", "high")!, "high")
+  assert_eq(effort_or_default("local:qwen", "xhigh")!, "xhigh")
 }
 
 test "a limit that is not a number of seconds leaves the usual one" {

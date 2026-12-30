@@ -1171,6 +1171,804 @@ say "== without a task, nothing is started"
 same "exit 2" "2" "$?"
 
 
+say "== models.json: two APIs, settings, tools, errand, and a key kept out of sight"
+mkdir -p "$tmp/mhome/.awamoride/agent" "$tmp/mix" "$tmp/mixr" "$tmp/mixe" "$tmp/mlog" "$tmp/mleak" "$tmp/mleaklog"
+python3 - "$tmp/mhome/.awamoride/agent/models.json" "${MIX_PORT:-18951}" "${LEAK_PORT:-18952}" <<'EOF'
+import sys
+open(sys.argv[1], "w").write("""{
+  // Both APIs under one provider, with a comment and a trailing comma as pi writes them.
+  "providers": {
+    "Mix": {
+      "baseUrl": "http://127.0.0.1:%s/v1",
+      "api": "openai-completions",
+      "apiKey": "$MIX_KEY",
+      "headers": {"X-Mix": "m1"},
+      "samplingParams": {"temperature": 0.7},
+      "models": [
+        {"id": "chat-1", "reasoning": true, "thinkingLevelMap": {"high": "high"},
+          "samplingParamsByThinkingLevel": {"high": {"top_p": 0.9}}},
+        {"id": "resp-1", "api": "openai-responses", "reasoning": true,
+          "thinkingLevelMap": {"high": "high"},
+          "samplingParamsByThinkingLevel": {"high": {"top_p": 0.9}}},
+      ],
+    },
+    "Leak": {"baseUrl": "http://127.0.0.1:%s/v1", "apiKey": "$LEAK_KEY",
+      "models": [{"id": "m"}]},
+  },
+}
+""" % (sys.argv[2], sys.argv[3]))
+EOF
+mport=${MIX_PORT:-18951}
+lport=${LEAK_PORT:-18952}
+serve_model() { python3 "$here/ci/fake-model.py" "$1" "$2" & model_server=$!; python3 -c 'import time; time.sleep(0.5)'; }
+stop_model() { kill "$model_server" 2> /dev/null || true; wait "$model_server" 2> /dev/null || true; }
+
+python3 - "$tmp/mix" <<'EOF'
+import json, sys
+d = sys.argv[1]
+json.dump({"content": "", "tool_calls": [{"name": "shell", "arguments": {"command": "echo from-chat"}}]}, open(f"{d}/reply-1.json", "w"))
+json.dump({"content": "Chat done."}, open(f"{d}/reply-2.json", "w"))
+EOF
+serve_model "$mport" "$tmp/mix"
+HOME="$tmp/mhome" MIX_KEY=sk-mix-777 ./comide -p "use the chat model" --yes --loop tools --model Mix/chat-1 --effort high > "$tmp/mix.out" 2> "$tmp/mix.err"
+same "chat completions conversation exits 0" "0" "$?"
+stop_model
+python3 - "$tmp/mix" > "$tmp/mix.sent" <<'EOF'
+import json, sys
+a = json.load(open(sys.argv[1] + "/request-1.json"))
+b = json.load(open(sys.argv[1] + "/request-2.json"))
+print("path", a["path"])
+print("headers", a["headers"].get("X-Mix"), a["authorization"])
+print("sampling", a["temperature"], a.get("top_p"), a.get("reasoning_effort"))
+print("shell tool", any(t["function"]["name"] == "shell" for t in a["tools"]))
+res = [m for m in b["messages"] if m["role"] == "tool"]
+print("tool result", len(res) == 1 and res[0]["tool_call_id"] == "call-1-0" and "from-chat" in res[0]["content"])
+EOF
+has "a chat-completions model goes to /chat/completions" "^path /v1/chat/completions$" "$tmp/mix.sent"
+has "the person's header and key arrive" "^headers m1 Bearer sk-mix-777$" "$tmp/mix.sent"
+has "samplingParams, its level override and effort arrive" "^sampling 0.7 0.9 high$" "$tmp/mix.sent"
+has "tools are sent" "^shell tool True$" "$tmp/mix.sent"
+has "the tool result goes back with its call id" "^tool result True$" "$tmp/mix.sent"
+has "usage is counted for chat completions" "2.0k in · 200 out" "$tmp/mix.err"
+
+python3 - "$tmp/mixr" <<'EOF'
+import json, sys
+d = sys.argv[1]
+json.dump({"content": "", "tool_calls": [{"name": "shell", "arguments": {"command": "echo from-resp"}}]}, open(f"{d}/reply-1.json", "w"))
+json.dump({"content": "Responses done."}, open(f"{d}/reply-2.json", "w"))
+EOF
+serve_model "$mport" "$tmp/mixr"
+HOME="$tmp/mhome" MIX_KEY=sk-mix-777 ./comide -p "use the responses model" --yes --loop tools --model Mix/resp-1 --effort high > "$tmp/mixr.out" 2> "$tmp/mixr.err"
+same "responses conversation exits 0" "0" "$?"
+stop_model
+python3 - "$tmp/mixr" > "$tmp/mixr.sent" <<'EOF'
+import json, sys
+a = json.load(open(sys.argv[1] + "/request-1.json"))
+b = json.load(open(sys.argv[1] + "/request-2.json"))
+print("path", a["path"])
+print("headers", a["headers"].get("X-Mix"), a["authorization"])
+print("sampling", a["temperature"], a.get("top_p"), a["reasoning"]["effort"], a["store"], a["max_output_tokens"])
+print("shell tool", any(t["name"] == "shell" for t in a["tools"]))
+inp = b["input"]
+calls = [x for x in inp if x.get("type") == "function_call"]
+outs = [x for x in inp if x.get("type") == "function_call_output"]
+print("round trip", len(calls) == 1 and len(outs) == 1 and calls[0]["call_id"] == outs[0]["call_id"] == "call-1-0" and "from-resp" in outs[0]["output"])
+EOF
+has "a responses model goes to /responses" "^path /v1/responses$" "$tmp/mixr.sent"
+has "its headers and key arrive too" "^headers m1 Bearer sk-mix-777$" "$tmp/mixr.sent"
+has "reasoning.effort, sampling and store arrive" "^sampling 0.7 0.9 high False 16384$" "$tmp/mixr.sent"
+has "responses tools are flattened" "^shell tool True$" "$tmp/mixr.sent"
+has "tool results are tied to their calls by call_id" "^round trip True$" "$tmp/mixr.sent"
+has "usage is counted for responses" "2.0k in · 200 out" "$tmp/mixr.err"
+
+python3 - "$tmp/mixe" <<'EOF'
+import json, sys
+d = sys.argv[1]
+say = lambda commands, done=False: json.dumps({"analysis": "a", "plan": "p", "commands": commands, "task_complete": done})
+for i, r in enumerate([say([{"command": "echo from-errand"}]), say([], True), say([], True)], 1):
+    json.dump({"content": r}, open(f"{d}/reply-{i}.json", "w"))
+EOF
+serve_model "$mport" "$tmp/mixe"
+HOME="$tmp/mhome" MIX_KEY=sk-mix-777 COMIDE_LOG_DIR="$tmp/mlog" ./comide errand "say hello" --model Mix/resp-1 > "$tmp/mixe.out" 2> "$tmp/mixe.err"
+same "errand with a defined model exits 0" "0" "$?"
+stop_model
+python3 - "$tmp/mixe" "$tmp/mlog" > "$tmp/mixe.sent" <<'EOF'
+import json, sys
+a = json.load(open(sys.argv[1] + "/request-1.json"))
+b = json.load(open(sys.argv[1] + "/request-2.json"))
+print("path", a["path"], a["headers"].get("X-Mix"), a["authorization"], a["temperature"])
+print("output", "from-errand" in json.dumps(b["input"]))
+print("record", len(json.load(open(sys.argv[2] + "/transcript.json"))))
+EOF
+has "errand sends to the model's own path with its settings" "^path /v1/responses m1 Bearer sk-mix-777 0.7$" "$tmp/mixe.sent"
+has "errand gets the command's output back" "^output True$" "$tmp/mixe.sent"
+has "errand writes its transcript" "^record 7$" "$tmp/mixe.sent"
+
+python3 - "$tmp/mleak" <<'EOF'
+import json, sys
+json.dump({"status": 401}, open(sys.argv[1] + "/reply-1.json", "w"))
+EOF
+serve_model "$lport" "$tmp/mleak"
+HOME="$tmp/mhome" MIX_KEY=sk-mix-777 LEAK_KEY=sk-leak-secret-999 COMIDE_LOG_DIR="$tmp/mleaklog" \
+  ./comide errand "try" --model Leak/m > "$tmp/leak.out" 2> "$tmp/leak.err"
+same "a 401 ends the errand with an error" "1" "$?"
+has "the status is shown" "status 401" "$tmp/leak.err"
+HOME="$tmp/mhome" MIX_KEY=sk-mix-777 LEAK_KEY=sk-leak-secret-999 ./comide -p "try" --yes --model Leak/m > "$tmp/leak2.out" 2> "$tmp/leak2.err"
+stop_model
+if grep -q "sk-leak-secret-999" "$tmp/leak.out" "$tmp/leak.err" "$tmp/leak2.out" "$tmp/leak2.err" "$tmp/mleaklog/transcript.json" "$tmp/mhome/.comide/sessions"/*/* 2>/dev/null; then
+  bad "a key quoted in a 401 is kept out of the screen and the records"
+else
+  say "ok: a key quoted in a 401 is kept out of the screen and the records"
+fi
+
+say "== C-13: a first failure keeps the request without recording a proven model"
+mkdir -p "$tmp/c13home/.awamoride/agent" "$tmp/c13proj" "$tmp/c13401w" "$tmp/c13unread" "$tmp/c13401t" "$tmp/c13resume"
+python3 - "$tmp/c13home/.awamoride/agent/models.json" "$mport" "$lport" <<'EOF'
+import json, sys
+p, mport, lport = sys.argv[1:4]
+open(p, "w").write("""{"providers": {
+  "Mix": {"baseUrl": "http://127.0.0.1:%s/v1", "api": "openai-completions", "apiKey": "$MIX_KEY",
+    "models": [{"id": "chat-2", "reasoning": true, "thinkingLevelMap": {"high": "high"}},
+               {"id": "resp-2", "api": "openai-responses"}]},
+  "Leak": {"baseUrl": "http://127.0.0.1:%s/v1", "apiKey": "$LEAK_KEY", "models": [{"id": "m"}]},
+}}""" % (mport, lport))
+EOF
+printf '{"defaultProvider": "Mix", "defaultModel": "chat-2", "defaultThinkingLevel": "high"}' \
+  > "$tmp/c13home/.awamoride/agent/settings.json"
+python3 - "$tmp/c13401w" "$tmp/c13unread" "$tmp/c13401t" <<'EOF'
+import json, sys
+w, u, t = sys.argv[1:4]
+json.dump({"status": 401}, open(f"{w}/reply-1.json", "w"))
+for i, text in enumerate(["Not a control object one.", "Not a control object two.", "Not a control object three."], 1):
+    json.dump({"content": text}, open(f"{u}/reply-{i}.json", "w"))
+json.dump({"status": 401}, open(f"{t}/reply-1.json", "w"))
+EOF
+serve_model "$lport" "$tmp/c13401w"
+HOME="$tmp/c13home" MIX_KEY=k1 LEAK_KEY=sk-c13-secret-401 ./comide -p "first try" --yes --model Leak/m --root "$tmp/c13proj" > "$tmp/c13w.out" 2> "$tmp/c13w.err"
+stop_model
+python3 - "$tmp/c13home/.comide/sessions" > "$tmp/c13w.sent" <<'EOF'
+import glob, json, sys
+f = sorted(glob.glob(sys.argv[1] + "/*/*.json"))[-1]
+d = json.load(open(f))
+print("model", repr(d["model"]), "effort", repr(d["effort"]))
+print("kept", any(m["role"] == "user" and "first try" in m["content"] for m in d["messages"]))
+EOF
+has "a first 401 in written records no model" "^model '' effort ''$" "$tmp/c13w.sent"
+has "and keeps the request" "^kept True$" "$tmp/c13w.sent"
+
+serve_model "$mport" "$tmp/c13unread"
+HOME="$tmp/c13home" MIX_KEY=k1 LEAK_KEY=sk-c13-secret-401 ./comide -p "unread try" --yes --model Mix/chat-2 --root "$tmp/c13proj" > "$tmp/c13u.out" 2> "$tmp/c13u.err"
+stop_model
+python3 - "$tmp/c13home/.comide/sessions" > "$tmp/c13u.sent" <<'EOF'
+import glob, json, sys
+f = sorted(glob.glob(sys.argv[1] + "/*/*.json"))[-1]
+d = json.load(open(f))
+print("model", repr(d["model"]), "effort", repr(d["effort"]))
+print("kept", any(m["role"] == "user" and "unread try" in m["content"] for m in d["messages"]))
+EOF
+has "a first unread reply in written records no model" "^model '' effort ''$" "$tmp/c13u.sent"
+has "and keeps the request" "^kept True$" "$tmp/c13u.sent"
+
+serve_model "$lport" "$tmp/c13401t"
+HOME="$tmp/c13home" MIX_KEY=k1 LEAK_KEY=sk-c13-secret-401 ./comide -p "tools try" --yes --loop tools --model Leak/m --root "$tmp/c13proj" > "$tmp/c13t.out" 2> "$tmp/c13t.err"
+stop_model
+python3 - "$tmp/c13home/.comide/sessions" > "$tmp/c13t.sent" <<'EOF'
+import glob, json, sys
+f = sorted(glob.glob(sys.argv[1] + "/*/*.json"))[-1]
+d = json.load(open(f))
+print("model", repr(d["model"]), "effort", repr(d["effort"]))
+print("kept", any(m["role"] == "user" and "tools try" in m["content"] for m in d["messages"]))
+EOF
+has "a first 401 in --loop tools records no model" "^model '' effort ''$" "$tmp/c13t.sent"
+has "and keeps the request" "^kept True$" "$tmp/c13t.sent"
+
+c13first=$(python3 - "$tmp/c13home/.comide/sessions" <<'EOF'
+import glob, json, sys
+for f in sorted(glob.glob(sys.argv[1] + "/*/*.json")):
+    d = json.load(open(f))
+    if any(m.get("role") == "user" and "first try" in m["content"] for m in d["messages"]):
+        print(d["id"])
+        break
+EOF
+)
+python3 - "$tmp/c13resume" <<'EOF'
+import json, sys
+obj = json.dumps({"analysis": "Back with the default.", "plan": "p", "commands": [], "task_complete": True})
+json.dump({"content": obj}, open(sys.argv[1] + "/reply-1.json", "w"))
+EOF
+serve_model "$mport" "$tmp/c13resume"
+HOME="$tmp/c13home" MIX_KEY=k1 LEAK_KEY=sk-c13-secret-401 CLOUDFLARE_ACCOUNT_ID=acc CLOUDFLARE_API_TOKEN=tok \
+  ./comide -p "after a failed start" --yes --resume "$c13first" --root "$tmp/c13proj" > "$tmp/c13r.out" 2> "$tmp/c13r.err"
+stop_model
+python3 - "$tmp/c13resume/request-1.json" > "$tmp/c13r.sent" <<'EOF'
+import json, sys
+a = json.load(open(sys.argv[1]))
+print("model", a["model"], "effort", a.get("reasoning_effort"))
+print("kept", any(m["role"] == "user" and "first try" in m["content"] for m in a["messages"]))
+EOF
+has "resuming a record with no model uses the saved default" "^model chat-2 effort high$" "$tmp/c13r.sent"
+has "and keeps the earlier request" "^kept True$" "$tmp/c13r.sent"
+if grep -q "cannot be used\|is not available" "$tmp/c13r.err"; then
+  bad "no unusable-model warning for an empty record"
+else
+  say "ok: no unusable-model warning for an empty record"
+fi
+
+say "== models.json: startup notice, --list-models, defaults and resume"
+rport=${RES_PORT:-18953}
+fake_done() { # DIR TEXT -- two `task_complete` replies for the written loop
+  python3 - "$1" "$2" <<'EOF'
+import json, sys
+d, text = sys.argv[1:3]
+obj = json.dumps({"analysis": text, "plan": "p", "commands": [], "task_complete": True})
+for i in range(1, 11):
+    json.dump({"content": obj}, open(f"{d}/reply-{i}.json", "w"))
+EOF
+}
+mkdir -p "$tmp/dhome/.awamoride/agent" "$tmp/rhome/.awamoride/agent" "$tmp/rproj" \
+  "$tmp/bhome/.awamoride/agent" "$tmp/bfake" "$tmp/list" "$tmp/r1" "$tmp/r2" "$tmp/r3" \
+  "$tmp/s/home/.awamoride/agent" "$tmp/s/proj" "$tmp/s/fakeA" "$tmp/s/fakeR"
+python3 - "$tmp/dhome/.awamoride/agent/models.json" "$tmp/rhome/.awamoride/agent/models.json" \
+  "$tmp/s/home/.awamoride/agent/models.json" "$rport" <<'EOF'
+import re, sys
+dhome, rhome, shome, port = sys.argv[1:5]
+raw = """{
+  // pi's own format, with a comment and a trailing comma.
+  "providers": {
+    "Mix": {
+      "baseUrl": "http://127.0.0.1:%s/v1", "api": "openai-completions",
+      "apiKey": "$MIX_KEY", "headers": {"X-Mix": "m2"},
+      "samplingParams": {"temperature": 0.3},
+      "models": [
+        {"id": "chat-2", "reasoning": true, "thinkingLevelMap": {"high": "high"}},
+        {"id": "resp-2", "api": "openai-responses"},
+      ],
+    },
+    "Other": {
+      "baseUrl": "http://127.0.0.1:%s/v1", "apiKey": "$OTHER_KEY",
+      "headers": {"X-Other": "o2"}, "reasoning": true,
+      "thinkingLevelMap": {"medium": "medium", "high": "high"}, "models": [{"id": "m"}],
+    },
+    "Bad": {"baseUrl": "http://127.0.0.1:%s/v1", "api": "anthropic-messages",
+      "apiKey": "$SECRET_VALUE_999", "models": [{"id": "no"}]},
+    "Note": {"baseUrl": "http://127.0.0.1:%s/v1", "apiKey": "$SECRET_VALUE_999",
+      "models": [{"id": "top", "topP": 0.4}]},
+  },
+}
+""" % (port, port, port, port)
+clean = re.sub(r",(\s*[}\]])", r"\1", re.sub(r"^\s*//.*$", "", raw, flags=re.M))
+open(dhome, "w").write(raw)
+open(rhome, "w").write(clean)
+open(shome, "w").write(clean)
+EOF
+
+serve_model "$rport" "$tmp/list"
+HOME="$tmp/dhome" MIX_KEY=k1 OTHER_KEY=k2 SECRET_VALUE_999=really-secret-abc \
+  ./comide --list-models > "$tmp/list.out" 2> "$tmp/list.err"
+same "--list-models exits 0" "0" "$?"
+stop_model
+same "--list-models prints only usable names" "Mix/chat-2
+Mix/resp-2
+Other/m
+Note/top" "$(cat "$tmp/list.out")"
+same "--list-models calls no model" "" "$(ls -A "$tmp/list")"
+same "the notice is one line" "1" "$(wc -l < "$tmp/list.err" | tr -d ' ')"
+has "an unsupported api is named without its value" "Bad/no: api is not an api this speaks" "$tmp/list.err"
+has "an unused field is named" "topP" "$tmp/list.err"
+if grep -q "really-secret-abc\|SECRET_VALUE_999" "$tmp/list.out" "$tmp/list.err"; then
+  bad "no value appears in the notice"
+else say "ok: no value appears in the notice"; fi
+./comide --help > "$tmp/help.out"
+has "--help mentions --list-models" "--list-models" "$tmp/help.out"
+
+mkdir -p "$tmp/readme/.awamoride/agent"
+python3 - "$here/README.md" "$tmp/readme/.awamoride/agent/models.json" <<'EOF'
+import re, sys
+text = open(sys.argv[1]).read()
+open(sys.argv[2], "w").write(re.search(r"```json\n(.*?)\n```", text, re.S).group(1) + "\n")
+EOF
+HOME="$tmp/readme" MY_KEY=dummy ./comide --list-models > "$tmp/readme.out" 2> "$tmp/readme.err"
+same "the example in README.md lists its models" "my_hyper/glm-5.3
+my_hyper/gpt-6-luna" "$(grep '^my_hyper/' "$tmp/readme.out")"
+
+printf '{"providers": ' > "$tmp/bhome/.awamoride/agent/models.json"
+fake_done "$tmp/bfake" "Started."
+HOME="$tmp/bhome" CLOUDFLARE_ACCOUNT_ID=acc CLOUDFLARE_API_TOKEN=tok COMIDE_FAKE="$tmp/bfake" \
+  ./comide -p "hi" --model cf:glm-5.3 --yes > "$tmp/b.out" 2> "$tmp/b.err"
+same "a broken models.json does not stop cf" "0" "$?"
+same "the broken file is named once" "1" "$(grep -c "$tmp/bhome/.awamoride/agent/models.json" "$tmp/b.err")"
+has "the answer is still written" "Started." "$tmp/b.out"
+
+printf '{"content": "First."}' > "$tmp/r1/reply-1.json"
+serve_model "$rport" "$tmp/r1"
+HOME="$tmp/rhome" MIX_KEY=k1 OTHER_KEY=k2 SECRET_VALUE_999=really-secret-abc \
+  ./comide -p "first question" --yes --loop tools --model Mix/chat-2 --effort high --root "$tmp/rproj" > "$tmp/r1.out" 2> "$tmp/r1.err"
+same "a conversation with a defined model exits 0" "0" "$?"
+stop_model
+python3 - "$tmp/r1/request-1.json" > "$tmp/r1.sent" <<'EOF'
+import json, sys
+a = json.load(open(sys.argv[1]))
+print("path", a["path"], "key", a["authorization"], "effort", a.get("reasoning_effort"), "temp", a.get("temperature"))
+EOF
+has "the chosen level and sampling reach the model" "^path /v1/chat/completions key Bearer k1 effort high temp 0.3$" "$tmp/r1.sent"
+
+printf '{"content": "Continued."}' > "$tmp/r2/reply-1.json"
+serve_model "$rport" "$tmp/r2"
+HOME="$tmp/rhome" MIX_KEY=k1 OTHER_KEY=k2 SECRET_VALUE_999=really-secret-abc \
+  ./comide -p "second question" --yes --loop tools --continue --root "$tmp/rproj" > "$tmp/r2.out" 2> "$tmp/r2.err"
+same "--continue exits 0" "0" "$?"
+stop_model
+python3 - "$tmp/r2/request-1.json" > "$tmp/r2.sent" <<'EOF'
+import json, sys
+a = json.load(open(sys.argv[1]))
+print("path", a["path"], "key", a["authorization"], "effort", a.get("reasoning_effort"))
+print("kept", any(m["role"] == "user" and "first question" in m["content"] for m in a["messages"]))
+EOF
+has "--continue restores the conversation's model and level" "^path /v1/chat/completions key Bearer k1 effort high$" "$tmp/r2.sent"
+has "--continue keeps the conversation's contents" "^kept True$" "$tmp/r2.sent"
+
+printf '{"content": "Overridden."}' > "$tmp/r3/reply-1.json"
+serve_model "$rport" "$tmp/r3"
+HOME="$tmp/rhome" MIX_KEY=k1 OTHER_KEY=k2 SECRET_VALUE_999=really-secret-abc \
+  ./comide -p "third question" --yes --loop tools --continue --model Other/m --root "$tmp/rproj" > "$tmp/r3.out" 2> "$tmp/r3.err"
+same "--model with --continue exits 0" "0" "$?"
+stop_model
+python3 - "$tmp/r3/request-1.json" > "$tmp/r3.sent" <<'EOF'
+import json, sys
+a = json.load(open(sys.argv[1]))
+print("header", a["headers"].get("X-Other"), "key", a["authorization"], "effort", a.get("reasoning_effort"))
+print("kept", any(m["role"] == "user" and "first question" in m["content"] for m in a["messages"]))
+EOF
+has "--model wins over the resumed model" "^header o2 key Bearer k2 effort high$" "$tmp/r3.sent"
+has "and the conversation is still there" "^kept True$" "$tmp/r3.sent"
+
+python3 - "$tmp/rhome/.awamoride/agent/models.json" <<'EOF'
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p))
+del d["providers"]["Other"]
+json.dump(d, open(p, "w"))
+EOF
+fake_done "$tmp/s/fakeR" "Still here."
+HOME="$tmp/rhome" MIX_KEY=k1 OTHER_KEY=k2 SECRET_VALUE_999=really-secret-abc \
+  CLOUDFLARE_ACCOUNT_ID=acc CLOUDFLARE_API_TOKEN=tok COMIDE_FAKE="$tmp/s/fakeR" \
+  ./comide -p "fourth question" --yes --continue --root "$tmp/rproj" > "$tmp/gone.out" 2> "$tmp/gone.err"
+same "a removed model does not stop --continue" "0" "$?"
+has "the removed model is named" "Other/m" "$tmp/gone.err"
+python3 - "$(ls -v "$tmp/s/fakeR"/request-*.json | tail -1)" > "$tmp/gone.sent" <<'EOF'
+import json, sys
+a = json.load(open(sys.argv[1]))
+print("model", a["model"])
+print("kept", any(m["role"] == "user" and "first question" in m["content"] for m in a["messages"]))
+EOF
+has "the conversation falls back to cf:glm-5.3" "^model cf:glm-5.3$" "$tmp/gone.sent"
+has "and keeps its contents" "^kept True$" "$tmp/gone.sent"
+
+printf '{"defaultProvider": "Other", "defaultModel": "m", "defaultThinkingLevel": "medium"}' \
+  > "$tmp/s/home/.awamoride/agent/settings.json"
+fake_done "$tmp/s/fakeA" "A."
+HOME="$tmp/s/home" MIX_KEY=k1 OTHER_KEY=k2 SECRET_VALUE_999=x COMIDE_FAKE="$tmp/s/fakeA" \
+  ./comide -p "session A" --yes --model Mix/chat-2 --effort high --root "$tmp/s/proj" > "$tmp/sa.out" 2> "$tmp/sa.err"
+sid=$(ls "$tmp/s/home/.comide/sessions/"*/*.json | sed 's|.*/||; s|\.json$||')
+mkdir -p "$tmp/s/req" "$tmp/s/req2"
+fake_done "$tmp/s/req" "Resumed A."
+serve_model "$rport" "$tmp/s/req"
+printf '/resume %s\nhello again\n' "$sid" | HOME="$tmp/s/home" MIX_KEY=k1 OTHER_KEY=k2 SECRET_VALUE_999=x \
+  ./comide --root "$tmp/s/proj" --yes > "$tmp/sr.out" 2> "$tmp/sr.err"
+same "/resume exits 0" "0" "$?"
+stop_model
+python3 - "$tmp/s/req/request-1.json" > "$tmp/sr.sent" <<'EOF'
+import json, sys
+a = json.load(open(sys.argv[1]))
+print("key", a["authorization"], "effort", a.get("reasoning_effort"))
+print("kept", any(m["role"] == "user" and "session A" in m["content"] for m in a["messages"]))
+EOF
+has "/resume restores the conversation's model and level" "^key Bearer k1 effort high$" "$tmp/sr.sent"
+has "/resume keeps its messages" "^kept True$" "$tmp/sr.sent"
+
+python3 - "$tmp/s/home/.awamoride/agent/models.json" <<'EOF'
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p))
+del d["providers"]["Mix"]
+json.dump(d, open(p, "w"))
+EOF
+fake_done "$tmp/s/req2" "Resumed anyway."
+serve_model "$rport" "$tmp/s/req2"
+printf '/resume %s\nhello again\n' "$sid" | HOME="$tmp/s/home" MIX_KEY=k1 OTHER_KEY=k2 SECRET_VALUE_999=x \
+  ./comide --root "$tmp/s/proj" --yes > "$tmp/sr2.out" 2> "$tmp/sr2.err"
+same "/resume with a removed model exits 0" "0" "$?"
+stop_model
+has "/resume names why it cannot use the model" "Mix/chat-2" "$tmp/sr2.out"
+python3 - "$tmp/s/req2/request-1.json" > "$tmp/sr2.sent" <<'EOF'
+import json, sys
+a = json.load(open(sys.argv[1]))
+print("key", a["authorization"], "effort", a.get("reasoning_effort"))
+EOF
+has "/resume keeps the current model and its saved level" "^key Bearer k2 effort medium$" "$tmp/sr2.sent"
+
+say "== /model and /thinking: lists, switching, saving and the level sent"
+mkdir -p "$tmp/phome/.awamoride/agent" "$tmp/pproj" "$tmp/pfake" "$tmp/pthink" "$tmp/pcf1" "$tmp/pcf2"
+python3 - "$tmp/phome/.awamoride/agent/models.json" "$rport" <<'EOF'
+import sys
+open(sys.argv[1], "w").write("""{
+  "providers": {
+    "my_hyper": {
+      "baseUrl": "http://127.0.0.1:%s/v1", "api": "openai-completions",
+      "apiKey": "$MIX_KEY", "samplingParams": {"temperature": 0.7},
+      "models": [
+        {"id": "gpt-6-luna", "name": "Luna", "contextWindow": 32768, "reasoning": true,
+          "thinkingLevelMap": {"off": null, "minimal": null, "low": "low", "medium": "medium",
+            "high": "high", "xhigh": null, "max": "max"}},
+        {"id": "xhigh-ok", "reasoning": true, "thinkingLevelMap": {"xhigh": "xhigh", "max": "max"}},
+        {"id": "no-think", "reasoning": false},
+        {"id": "nope", "api": "anthropic-messages"},
+      ],
+    },
+  },
+}
+""" % sys.argv[2])
+EOF
+python3 - "$tmp/pfake" "$tmp/pthink" "$tmp/pcf1" "$tmp/pcf2" <<'EOF'
+import json, sys
+obj = json.dumps({"analysis": "Done.", "plan": "p", "commands": [], "task_complete": True})
+for d in sys.argv[1:]:
+    for i in range(1, 10):
+        json.dump({"content": obj}, open(f"{d}/reply-{i}.json", "w"))
+EOF
+pdrive() { # NAME KEYS ARGS
+  ( cd "$tmp/pproj" && HOME="$tmp/phome" MIX_KEY=k1 CLOUDFLARE_ACCOUNT_ID=acc CLOUDFLARE_API_TOKEN=tok \
+      COMIDE_NOTIFY=0 COMIDE_FAKE="$tmp/pfake" \
+      python3 "$here/ci/pty-drive.py" 20 "$2" -- "$here/comide" --yes $3 > "$tmp/$1.raw" 2>&1 )
+  python3 - "$tmp/$1.raw" "$tmp/$1.txt" <<'EOF'
+import re, sys
+s = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+open(sys.argv[2], "w").write(re.sub(r"\x1b\[[0-9;?<>]*[A-Za-z]", " ", s).replace("\r", "\n"))
+EOF
+}
+pdrive p1 '/model\r@2,no-think@3,\r@4,/status\r@5,/context\r@6,\x03@8,\x03@8.4' '--model my_hyper/gpt-6-luna'
+has "/model filters and switches, showing the actual level" "model: my_hyper/no-think · thinking: off" "$tmp/p1.txt"
+has "the status line under the box shows the actual level" "my_hyper/no-think · off ·" "$tmp/p1.txt"
+has "/status shows the actual level" "thinking: off (/thinking to change)" "$tmp/p1.txt"
+has "/context shows the note threshold" "a note takes the conversation's place above 120k tokens" "$tmp/p1.txt"
+pdrive p2 '/model\r@2,no-think@3,\x13@4,\x03@8,\x03@8.4' '--model my_hyper/gpt-6-luna'
+python3 - "$tmp/phome/.awamoride/agent/settings.json" > "$tmp/p2.saved" <<'EOF'
+import json, sys
+d = json.load(open(sys.argv[1]))
+print(d.get("defaultProvider"), d.get("defaultModel"))
+EOF
+same "Ctrl+S in /model saves the default" "my_hyper no-think" "$(cat "$tmp/p2.saved")"
+pdrive p3 '/status\r@2,\x03@5,\x03@5.4' ''
+has "the next conversation starts with the saved default" "model: my_hyper/no-think · asked in writing" "$tmp/p3.txt"
+pdrive p4 '/model\r@2.5,nope@4,\r@5,\x1b@6.5,/status\r@7.5,\x03@11,\x03@11.4' '--model my_hyper/gpt-6-luna'
+has "an unsupported api is shown in the list" "×  my_hyper/nope" "$tmp/p4.txt"
+has "Enter on it does not switch the model" "model: my_hyper/gpt-6-luna · asked in writing" "$tmp/p4.txt"
+has "Esc leaves the model alone" "Choose a model   declined" "$tmp/p4.txt"
+pdrive p5 '/thi\t@2.5,\r@3.5,\x1b@6,/help\r@7,/context\r@8,\x03@11,\x03@11.4' '--model my_hyper/gpt-6-luna'
+has "Tab completes /thinking" "Choose a thinking level" "$tmp/p5.txt"
+has "/help lists /thinking" "/thinking  list thinking levels and choose one" "$tmp/p5.txt"
+has "/context follows the model's contextWindow" "a note takes the conversation's place above 24k tokens" "$tmp/p5.txt"
+has "COMIDE_COMPACT_TOKENS is not needed to show it" "contextWindow" "$tmp/p5.txt"
+python3 - "$tmp/p5.txt" > "$tmp/p5.levels" <<'EOF'
+import re, sys
+lines = open(sys.argv[1], encoding="utf-8", errors="replace").read().split("\n")
+shown = [m.group(1) for l in lines for m in [re.match(r"\s*[❯×]*\s*(off|minimal|low|medium|high|xhigh|max)\s*$", l)] if m]
+print(" ".join(shown))
+EOF
+same "/thinking offers only the levels this model allows" "low medium high max" "$(cat "$tmp/p5.levels")"
+pdrive p6 '/thinking\r@2.5,\x1b@5.5,\x03@8,\x03@8.4' '--model my_hyper/no-think'
+python3 - "$tmp/p6.txt" > "$tmp/p6.levels" <<'EOF'
+import re, sys
+lines = open(sys.argv[1], encoding="utf-8", errors="replace").read().split("\n")
+shown = [m.group(1) for l in lines for m in [re.match(r"\s*[❯×]*\s*(off|minimal|low|medium|high|xhigh|max)\s*$", l)] if m]
+print(" ".join(shown))
+EOF
+same "a model that does not reason offers only off" "off" "$(cat "$tmp/p6.levels")"
+serve_model "$rport" "$tmp/pthink"
+pdrive p7 '/thinking high\r@3,hello@5,\r@5.5,\x03@10,\x03@10.4' '--model my_hyper/gpt-6-luna --loop tools'
+stop_model
+python3 - "$tmp/pthink/request-1.json" > "$tmp/p7.sent" <<'EOF'
+import json, sys
+a = json.load(open(sys.argv[1]))
+print("effort", a.get("reasoning_effort"), "temp", a.get("temperature"))
+EOF
+has "/thinking high reaches the next request" "^effort high temp 0.7$" "$tmp/p7.sent"
+pdrive p7b '/thinking\r@2.5,high@4,\x13@5.5,\x03@9,\x03@9.4' '--model my_hyper/gpt-6-luna'
+python3 - "$tmp/phome/.awamoride/agent/settings.json" > "$tmp/p7b.saved" <<'EOF'
+import json, sys
+d = json.load(open(sys.argv[1]))
+print(d.get("defaultThinkingLevel"), d.get("defaultModel"))
+EOF
+same "Ctrl+S in /thinking saves the level and keeps the saved model" "high no-think" "$(cat "$tmp/p7b.saved")"
+# On a legacy model like cf:glm-5.3, /thinking sends the same effort as --effort.
+mkdir -p "$tmp/cfhome"
+HOME="$tmp/cfhome" CLOUDFLARE_ACCOUNT_ID=acc CLOUDFLARE_API_TOKEN=tok COMIDE_FAKE="$tmp/pcf1" \
+  ./comide -p "hi" --yes --model cf:glm-5.3 --effort high > /dev/null 2>&1
+( cd "$tmp/pproj" && HOME="$tmp/cfhome" CLOUDFLARE_ACCOUNT_ID=acc CLOUDFLARE_API_TOKEN=tok \
+    COMIDE_NOTIFY=0 COMIDE_FAKE="$tmp/pcf2" \
+    python3 "$here/ci/pty-drive.py" 14 '/thinking high\r@2.5,hello@4,\r@4.5,\x03@9,\x03@9.4' \
+    -- "$here/comide" --yes --model cf:glm-5.3 > "$tmp/p8.raw" 2>&1 )
+python3 - "$tmp/cfhome/.comide/sessions" > "$tmp/p8.saved" <<'EOF'
+import glob, json, sys
+print(" ".join(sorted(json.load(open(f)).get("effort", "") for f in glob.glob(sys.argv[1] + "/*/*.json"))))
+EOF
+same "on cf, /thinking high sends the same as --effort high" "high high" "$(cat "$tmp/p8.saved")"
+pdrive p9 '/model my_hyper/gpt-6-luna\r@2.5,/status\r@4,\x03@7,\x03@7.4' '--model my_hyper/xhigh-ok --effort xhigh'
+has "switching snaps the level and shows the one really used" "model: my_hyper/gpt-6-luna · thinking: max" "$tmp/p9.txt"
+has "/status shows the snapped level too" "thinking: max (/thinking to change)" "$tmp/p9.txt"
+
+say "== C-4: a Responses answer is shown before the completed event, and only once"
+mkdir -p "$tmp/c4home/.awamoride/agent" "$tmp/c4proj" "$tmp/c4early" "$tmp/c4full"
+python3 - "$tmp/c4home/.awamoride/agent/models.json" "$rport" <<'EOF'
+import sys
+open(sys.argv[1], "w").write("""{
+  "providers": {"Stream": {"baseUrl": "http://127.0.0.1:%s/v1",
+    "api": "openai-responses", "apiKey": "$MIX_KEY", "models": [{"id": "m"}]}},
+}
+""" % sys.argv[2])
+EOF
+python3 - "$tmp/c4early" "$tmp/c4full" <<'EOF'
+import json, sys
+obj = json.dumps({"analysis": "AlphaOne\n" + "filler " * 10 + "\nBetaTwo",
+                  "plan": "p", "commands": [], "task_complete": True})
+for d in sys.argv[1:]:
+    json.dump({"content": obj, "delay": 1.5}, open(f"{d}/reply-1.json", "w"))
+EOF
+serve_model "$rport" "$tmp/c4early"
+( cd "$tmp/c4proj" && HOME="$tmp/c4home" MIX_KEY=k1 CLOUDFLARE_ACCOUNT_ID=acc CLOUDFLARE_API_TOKEN=tok \
+    COMIDE_NOTIFY=0 python3 "$here/ci/pty-drive.py" 7 'hello@2.5,\r@3' \
+    -- "$here/comide" --yes --model Stream/m > "$tmp/c4early.raw" 2>&1 )
+stop_model
+python3 - "$tmp/c4early.raw" "$tmp/c4early.txt" <<'EOF'
+import re, sys
+s = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+open(sys.argv[2], "w").write(re.sub(r"\x1b\[[0-9;?<>]*[A-Za-z]", " ", s).replace("\r", "\n"))
+EOF
+has "the answer starts on screen before the completed event" "AlphaOne" "$tmp/c4early.txt"
+if grep -q "BetaTwo\|steps ·" "$tmp/c4early.txt"; then
+  bad "the completed answer has not arrived yet"
+else
+  say "ok: the completed answer has not arrived yet"
+fi
+serve_model "$rport" "$tmp/c4full"
+( cd "$tmp/c4proj" && HOME="$tmp/c4home" MIX_KEY=k1 CLOUDFLARE_ACCOUNT_ID=acc CLOUDFLARE_API_TOKEN=tok \
+    COMIDE_NOTIFY=0 python3 "$here/ci/pty-drive.py" 13 'hello@2.5,\r@3,\x03@12,\x03@12.4' \
+    -- "$here/comide" --yes --model Stream/m > "$tmp/c4full.raw" 2>&1 )
+stop_model
+python3 - "$tmp/c4full.raw" "$tmp/c4full.txt" <<'EOF'
+import re, sys
+s = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+open(sys.argv[2], "w").write(re.sub(r"\x1b\[[0-9;?<>]*[A-Za-z]", " ", s).replace("\r", "\n"))
+EOF
+same "the completed answer appears once, not twice" "1 1" "$(printf '%s %s' "$(grep -o AlphaOne "$tmp/c4full.txt" | wc -l | tr -d ' ')" "$(grep -o BetaTwo "$tmp/c4full.txt" | wc -l | tr -d ' ')")"
+
+say "== C-1: a written reply is parsed once, its secret is hidden and @body: content is written"
+mkdir -p "$tmp/c1home/.awamoride/agent" "$tmp/c1proj" "$tmp/c1conv" "$tmp/c1errdir" "$tmp/c1log" "$tmp/c1tmp"
+python3 - "$tmp/c1home/.awamoride/agent/models.json" "$mport" <<'EOF'
+import sys
+open(sys.argv[1], "w").write("""{
+  "providers": {"C1": {"baseUrl": "http://127.0.0.1:%s/v1",
+    "api": "openai-responses", "apiKey": "$C1_KEY", "models": [{"id": "m"}]}},
+}
+""" % sys.argv[2])
+EOF
+python3 - "$tmp/c1conv" "$tmp/c1errdir" <<'EOF'
+import json, sys
+c, e = sys.argv[1:3]
+secret = "sk-c1-json-escape-987"
+esc = "\\u0073" + secret[1:]
+obj = json.dumps({"analysis": "Wrote it " + secret, "plan": "p",
+  "commands": [{"tool": "write", "args": {"path": "body-at.txt", "content": "@body:x", "note": secret}}],
+  "task_complete": True}).replace(secret, esc)
+json.dump({"content": obj + "\n<<<BODY x\n@body:literal\nsecond line\n>>>BODY x\n"}, open(f"{c}/reply-1.json", "w"))
+for i, analysis in enumerate(["Working " + secret, "Finished " + secret], 1):
+    obj = json.dumps({"analysis": analysis, "plan": "p", "commands": [{"command": "echo ok"}] if i == 1 else [], "task_complete": True}).replace(secret, esc)
+    json.dump({"content": obj}, open(f"{e}/reply-{i}.json", "w"))
+EOF
+serve_model "$mport" "$tmp/c1conv"
+HOME="$tmp/c1home" C1_KEY=sk-c1-json-escape-987 TMPDIR="$tmp/c1tmp" \
+  ./comide -p "write a note" --yes --model C1/m --root "$tmp/c1proj" > "$tmp/c1conv.out" 2> "$tmp/c1conv.err"
+same "the conversation with an escaped secret exits 0" "0" "$?"
+stop_model
+has "a file body beginning with @body: was written as content" "^@body:literal$" "$tmp/c1proj/body-at.txt"
+has "and its second line too" "^second line$" "$tmp/c1proj/body-at.txt"
+python3 - "$tmp/c1tmp" "$tmp/c1home/.comide/sessions" "$tmp/c1conv.out" "$tmp/c1conv.err" > "$tmp/c1conv.check" <<'EOF'
+import glob, json, os, sys
+secret = "sk-c1-json-escape-987"
+files = list(sys.argv[1:]) + glob.glob(sys.argv[1] + "/**/*", recursive=True) + glob.glob(sys.argv[2] + "/**/*", recursive=True)
+leaks = []
+for f in files:
+    if not os.path.isfile(f):
+        continue
+    text = open(f, encoding="utf-8", errors="replace").read()
+    found = secret in text or "\\u0073k-c1-json-escape-987" in text
+    try:
+        decoded = json.dumps(json.loads(text))
+        found = found or secret in decoded
+    except (ValueError, TypeError):
+        pass
+    if found:
+        leaks.append(f)
+print("leaks", len(leaks))
+EOF
+has "no escaped secret in the conversation's screen or records" "^leaks 0$" "$tmp/c1conv.check"
+
+serve_model "$mport" "$tmp/c1errdir"
+HOME="$tmp/c1home" C1_KEY=sk-c1-json-escape-987 COMIDE_LOG_DIR="$tmp/c1log" \
+  ./comide errand "write a note" --model C1/m > "$tmp/c1err.out" 2> "$tmp/c1err.err"
+same "the errand with an escaped secret exits 0" "0" "$?"
+stop_model
+python3 - "$tmp/c1log" "$tmp/c1err.out" "$tmp/c1err.err" > "$tmp/c1err.check" <<'EOF'
+import glob, json, os, sys
+secret = "sk-c1-json-escape-987"
+files = list(sys.argv[1:]) + glob.glob(sys.argv[1] + "/*")
+leaks = []
+for f in files:
+    if not os.path.isfile(f):
+        continue
+    text = open(f, encoding="utf-8", errors="replace").read()
+    found = secret in text or "\\u0073k-c1-json-escape-987" in text
+    try:
+        decoded = json.dumps(json.loads(text))
+        found = found or secret in decoded
+    except (ValueError, TypeError):
+        pass
+    if found:
+        leaks.append(f)
+print("leaks", len(leaks))
+EOF
+has "no escaped secret in the errand's output or records" "^leaks 0$" "$tmp/c1err.check"
+
+say "== solve and explore: golemide's model, credentials and refusal"
+mkdir -p "$tmp/solve_home/.awamoride/agent" "$tmp/solve_proj" "$tmp/solve_log" "$tmp/solve_tmp" \
+  "$tmp/solve_fake" "$tmp/solve_switch" "$tmp/solve_follow" "$tmp/solve_refuse"
+python3 - "$tmp/solve_home/.awamoride/agent/models.json" "$rport" <<'EOF'
+import sys
+open(sys.argv[1], "w").write("""{
+  "providers": {
+    "Solve": {
+      "baseUrl": "http://127.0.0.1:%s/v1", "api": "openai-completions",
+      "apiKey": "$SOLVE_KEY", "models": [
+        {"id": "chat"}, {"id": "chat2"},
+        {"id": "resp", "api": "openai-responses"},
+        {"id": "hdr", "headers": {"X-H": "1"}},
+      ],
+    },
+  },
+}
+""" % sys.argv[2])
+EOF
+python3 - "$tmp/fake-golemide" "$tmp/fake-runner" "$tmp/solve_fake" "$tmp/solve_switch" "$tmp/solve_follow" <<'EOF'
+import json, sys
+golemide, runner, dfake, dswitch, dfollow = sys.argv[1:]
+open(golemide, "w").write("""#!/bin/sh
+if [ "$1" = "--version" ]; then printf '%s\\n' 'golemide 0.4.0'; exit 0; fi
+# Identify the env file actually sourced for this call by the key that reached golemide.
+envfile=""
+for f in "${TMPDIR:-/tmp}"/comide-solve-env*; do
+  [ -f "$f" ] || continue
+  if grep -Fq "export AWAMORIDE_API_KEY='$AWAMORIDE_API_KEY'" "$f"; then envfile="$f"; break; fi
+done
+printf '%s\\n' "$envfile" > "$LOG/envfile.txt"
+{
+  printf 'args'
+  for a in "$@"; do printf ' %s' "$a"; done
+  printf '\\nbase=%s\\nkey=%s\\nstrong_base=%s\\nstrong_key=%s\\n' "$AWAMORIDE_BASE_URL" "$AWAMORIDE_API_KEY" "$AWAMORIDE_STRONG_BASE_URL" "$AWAMORIDE_STRONG_API_KEY"
+  printf 'ps=%s\\n' "$(ps -eo args | grep -c '[s]k-solve-secret-321')"
+  printf 'envfile=%s\\nmode=%s\\n' "$envfile" "$(stat -c '%a' "$envfile" 2>/dev/null)"
+} > "$LOG/golemide.txt"
+printf '%s\\n' '{"ok":true,"status":"solved","exit":0,"attempts":1,"changed":[],"warnings":[],"attempt_log":[{"model":"awamoride:chat"}]}'
+""")
+open(runner, "w").write("""#!/bin/sh
+{ printf 'args'; for a in "$@"; do printf ' %s' "$a"; done; printf '\\n'; } > "$LOG/runner.txt"
+shift 2
+exec "$@"
+""")
+call_solve = json.dumps({"analysis": "a", "plan": "p", "commands": [{"tool": "solve", "args": {"task": "fix it", "verify": "true"}}], "task_complete": True})
+done = json.dumps({"analysis": "Done.", "plan": "p", "commands": [], "task_complete": True})
+for d, first in [(dfake, call_solve), (dswitch, done), (dfollow, call_solve)]:
+    for i in range(1, 11):
+        json.dump({"content": first if i == 1 else done}, open(f"{d}/reply-{i}.json", "w"))
+EOF
+chmod +x "$tmp/fake-golemide" "$tmp/fake-runner"
+
+solve_run() { # OUT FAKE EXTRA...
+  out=$1; fake=$2; shift 2
+  rm -f "$tmp/solve_tmp"/comide-solve-env*
+  HOME="$tmp/solve_home" LOG="$tmp/solve_log" TMPDIR="$tmp/solve_tmp" SOLVE_KEY=sk-solve-secret-321 \
+    CLOUDFLARE_ACCOUNT_ID=acc CLOUDFLARE_API_TOKEN=tok COMIDE_FAKE="$fake" \
+    ./comide -p "fix it" --yes --golemide "$tmp/fake-golemide" "$@" > "$tmp/$out.out" 2> "$tmp/$out.err"
+}
+solve_run solve_a "$tmp/solve_fake" --model Solve/chat
+same "defined model solve exits 0" "0" "$?"
+has "golemide gets awamoride:" "--model awamoride:chat" "$tmp/solve_log/golemide.txt"
+has "and the defined model's address" "^base=http://127.0.0.1:$rport/v1$" "$tmp/solve_log/golemide.txt"
+has "and its resolved key" "^key=sk-solve-secret-321$" "$tmp/solve_log/golemide.txt"
+has "the credentials come from a 0600 file" "^mode=600$" "$tmp/solve_log/golemide.txt"
+has "the credential file actually passed is identified" "^envfile=$tmp/solve_tmp/comide-solve-env" "$tmp/solve_log/golemide.txt"
+same "the key is on no process command line" "0" "$(grep '^ps=' "$tmp/solve_log/golemide.txt" | cut -d= -f2)"
+envfile=$(cat "$tmp/solve_log/envfile.txt" 2>/dev/null)
+if [ -n "$envfile" ] && [ ! -e "$envfile" ]; then say "ok: the credential file is gone afterwards"
+else bad "the credential file is gone afterwards"; fi
+if grep -q "sk-solve-secret-321" "$tmp/solve_a.out" "$tmp/solve_a.err" "$tmp/solve_home/.comide/sessions"/*/* 2>/dev/null; then
+  bad "the key is kept out of the screen and the records"
+else say "ok: the key is kept out of the screen and the records"; fi
+
+rm -f "$tmp/solve_log/golemide.txt" "$tmp/solve_log/runner.txt" "$tmp/solve_log/envfile.txt"
+solve_run solve_r "$tmp/solve_fake" --runner "$tmp/fake-runner" --model Solve/chat
+same "solve with --runner exits 0" "0" "$?"
+has "the runner is outside the credential wrapper" "^args solve -- $tmp/fake-golemide" "$tmp/solve_log/runner.txt"
+has "and golemide still gets the key" "^key=sk-solve-secret-321$" "$tmp/solve_log/golemide.txt"
+has "the credential file is 0600 with --runner too" "^mode=600$" "$tmp/solve_log/golemide.txt"
+envfile=$(cat "$tmp/solve_log/envfile.txt" 2>/dev/null)
+if [ -n "$envfile" ] && [ ! -e "$envfile" ]; then say "ok: no credential file is left with --runner"
+else bad "no credential file is left with --runner"; fi
+
+sdrive() { # NAME FAKE KEYS ARGS
+  rm -f "$tmp/solve_tmp"/comide-solve-env*
+  ( cd "$tmp/solve_proj" && HOME="$tmp/solve_home" LOG="$tmp/solve_log" TMPDIR="$tmp/solve_tmp" SOLVE_KEY=sk-solve-secret-321 \
+      CLOUDFLARE_ACCOUNT_ID=acc CLOUDFLARE_API_TOKEN=tok COMIDE_NOTIFY=0 COMIDE_FAKE="$2" \
+      python3 "$here/ci/pty-drive.py" 20 "$3" -- "$here/comide" --yes --golemide "$tmp/fake-golemide" $4 > "$tmp/$1.raw" 2>&1 )
+  python3 - "$tmp/$1.raw" "$tmp/$1.txt" <<'EOF'
+import re, sys
+s = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+open(sys.argv[2], "w").write(re.sub(r"\x1b\[[0-9;?<>]*[A-Za-z]", " ", s).replace("\r", "\n"))
+EOF
+}
+
+sdrive solve_follow "$tmp/solve_follow" '/agents\r@2.5,/model Solve/chat2\r@4,/agents\r@5.5,solve it@7,\r@7.5,\x03@12,\x03@12.4' '--model Solve/chat'
+has "explore follows /model" "It runs read-only on Solve/chat2" "$tmp/solve_follow.txt"
+has "golemide follows /model" "--model awamoride:chat2" "$tmp/solve_log/golemide.txt"
+has "and gets the new model's key" "^key=sk-solve-secret-321$" "$tmp/solve_log/golemide.txt"
+
+sdrive solve_switch "$tmp/solve_switch" 'hello@2,\r@2.5,/model Solve/resp\r@5,fix it@7,\r@7.5,\x03@12,\x03@12.4' '--model Solve/chat'
+has "switching to an uncallable model says why once" "solve is not available with Solve/resp" "$tmp/solve_switch.txt"
+same "the notice is shown once" "1" "$(grep -c 'solve is not available with Solve/resp' "$tmp/solve_switch.txt")"
+python3 - "$tmp/solve_switch/request-1.json" "$tmp/solve_switch/request-2.json" > "$tmp/solve_switch.sent" <<'EOF'
+import json, sys
+a, b = (json.load(open(p))["messages"][0]["content"] for p in sys.argv[1:3])
+print("before", "- solve:" in a)
+print("after", "- solve:" in b)
+EOF
+has "the system prompt had solve before the switch" "^before True$" "$tmp/solve_switch.sent"
+has "and has no solve after it" "^after False$" "$tmp/solve_switch.sent"
+
+rm -f "$tmp/solve_log/golemide.txt"
+python3 - "$tmp/solve_refuse" <<'EOF'
+import json, sys
+d = sys.argv[1]
+json.dump({"content": "", "tool_calls": [{"name": "solve", "arguments": {"task": "fix", "verify": "true"}}]}, open(f"{d}/reply-1.json", "w"))
+json.dump({"content": "Edited directly."}, open(f"{d}/reply-2.json", "w"))
+EOF
+serve_model "$rport" "$tmp/solve_refuse"
+HOME="$tmp/solve_home" SOLVE_KEY=sk-solve-secret-321 CLOUDFLARE_ACCOUNT_ID=acc CLOUDFLARE_API_TOKEN=tok \
+  ./comide -p "fix it" --yes --loop tools --model Solve/hdr > "$tmp/solve_refuse.out" 2> "$tmp/solve_refuse.err"
+stop_model
+same "a conversation on a responses model exits 0" "0" "$?"
+python3 - "$tmp/solve_refuse/request-1.json" "$tmp/solve_refuse/request-2.json" > "$tmp/solve_refuse.sent" <<'EOF'
+import json, sys
+a = json.load(open(sys.argv[1]))
+b = json.load(open(sys.argv[2]))
+print("tools", [t["function"]["name"] for t in a["tools"]])
+print("system", "solve" in a["messages"][0]["content"])
+print("refused", "headers cannot be passed to golemide" in json.dumps(b["messages"]) and "Edit the files directly" in json.dumps(b["messages"]))
+EOF
+has "solve is absent from the tools definitions" "^tools \['read', 'outline', 'search', 'tree', 'map', 'look', 'edit', 'write', 'shell', 'cell', 'reference', 'web_search', 'web_fetch', 'skill', 'explore', 'mcp_tools', 'mcp_describe', 'mcp_call', 'remember'\]$" "$tmp/solve_refuse.sent"
+has "and from the system prompt" "^system False$" "$tmp/solve_refuse.sent"
+has "calling solve is refused" "^refused True$" "$tmp/solve_refuse.sent"
+if [ -e "$tmp/solve_log/golemide.txt" ]; then bad "golemide is not started when solve is refused"; else say "ok: golemide is not started when solve is refused"; fi
+
+rm -f "$tmp/solve_log/golemide.txt"
+COMIDE_SOLVE_MODEL=cf:glm-5.3 solve_run solve_override "$tmp/solve_fake" --model Solve/resp
+same "COMIDE_SOLVE_MODEL overrides a responses model" "0" "$?"
+has "golemide uses the override" "--model cf:glm-5.3" "$tmp/solve_log/golemide.txt"
+has "with no awamoride credentials" "^key=$" "$tmp/solve_log/golemide.txt"
+python3 - "$tmp/solve_fake/request-1.json" > "$tmp/solve_override.sent" <<'EOF'
+import json, sys
+print("prompt", "- solve:" in json.load(open(sys.argv[1]))["messages"][0]["content"])
+EOF
+has "the override keeps solve in the system prompt" "^prompt True$" "$tmp/solve_override.sent"
+
 say "== under nautra: the same work with no key in reach, and a terminal that cannot leave"
 NAUTRA=${NAUTRA:-$(command -v nautra || true)}
 if [ -z "$NAUTRA" ] || [ ! -x "$NAUTRA" ]; then

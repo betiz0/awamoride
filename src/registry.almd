@@ -1,0 +1,969 @@
+// The models a person defines, in pi's models.json, and the defaults /model and /thinking
+// save (Decision 1, 2, 3, 5, 12).
+//
+//   ~/.awamoride/agent/models.json     the person's models
+//   ~/.awamoride/agent/settings.json   the defaults, written by Ctrl+S
+//
+// The file is pi's, and so is not strict JSON: `//` comments and trailing commas are taken
+// out before it is read, as pi does. Only the person's file is read: a project's own copy is
+// not, because `apiKey` may name a command (spec: プロジェクトの定義を読まない).
+//
+// Everything here is pure but reading the file: the text is read and handed to `interpret`,
+// which a test can call with a file of its own, and no network is touched.
+
+import env
+import fs
+import json
+import process
+
+// The levels a model may think at, lowest first.
+let LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+
+// The `api` values this speaks. A model with another is listed with a reason and not chosen.
+let APIS = ["openai-completions", "openai-responses"]
+let DEFAULT_API = "openai-completions"
+
+// One model, with the provider's settings under it (Decision 1: the model's `api` and
+// `baseUrl` win; `headers` and `compat` are laid over the provider's key by key).
+// `problem` is why it cannot be chosen, "" when it can.
+type Definition = {
+  provider: String, id: String, name: String, api: String, base_url: String, api_key: String,
+  headers: List[(String, String)], compat: Value, max_tokens: Int?, context_window: Int?,
+  reasoning: Bool, levels: Value, sampling: Value, by_level: Value, inputs: List[String], problem: String,
+}
+
+// What the file holds, and what the person should be told about it. A note names a field and
+// never carries a value.
+type Registry = { definitions: List[Definition], notes: List[String] }
+
+// The first of two that is there.
+fn or_else_opt[A](a: A?, b: A?) -> A? = option.or_else(a, () => b)
+
+// ── Reading pi's JSON ──
+
+// `//` comments, outside strings only. A `//` inside a string ("https://…") is left alone.
+fn strip_comments(text: String) -> String = {
+  let chars = string.to_list(text)
+  let n = list.len(chars)
+  var out: List[String] = []
+  var i = 0
+  var quoted = false
+  var escaped = false
+  while i < n {
+    let c = list.get(chars, i) ?? ""
+    if quoted then {
+      list.push(out, c)
+      if escaped then { escaped = false }
+      else if c == "\\" then { escaped = true }
+      else if c == "\"" then { quoted = false }
+      i = i + 1
+    } else if c == "\"" then {
+      quoted = true
+      list.push(out, c)
+      i = i + 1
+    } else if c == "/" and (list.get(chars, i + 1) ?? "") == "/" then {
+      var j = i
+      while j < n and (list.get(chars, j) ?? "") != "\n" { j = j + 1 }
+      i = j
+    } else {
+      list.push(out, c)
+      i = i + 1
+    }
+  }
+  string.from_list(out)
+}
+
+// A `,` that only whitespace and then `}` or `]` follows, outside strings.
+fn strip_trailing_commas(text: String) -> String = {
+  let chars = string.to_list(text)
+  let n = list.len(chars)
+  var out: List[String] = []
+  var i = 0
+  var quoted = false
+  var escaped = false
+  while i < n {
+    let c = list.get(chars, i) ?? ""
+    if quoted then {
+      list.push(out, c)
+      if escaped then { escaped = false }
+      else if c == "\\" then { escaped = true }
+      else if c == "\"" then { quoted = false }
+      i = i + 1
+    } else if c == "\"" then {
+      quoted = true
+      list.push(out, c)
+      i = i + 1
+    } else if c == "," then {
+      var j = i + 1
+      while j < n and string.is_whitespace(list.get(chars, j) ?? "") { j = j + 1 }
+      let next = list.get(chars, j) ?? ""
+      if next == "}" or next == "]" then { i = i + 1 }
+      else { list.push(out, c); i = i + 1 }
+    } else {
+      list.push(out, c)
+      i = i + 1
+    }
+  }
+  string.from_list(out)
+}
+
+// The file as JSON: both of the above, in the order that reads.
+fn clean(text: String) -> String = strip_trailing_commas(strip_comments(text))
+
+// ── Reading the definition ──
+
+fn pairs_of(v: Value) -> List[(String, Value)] = value.as_object(v) ?? []
+
+fn strings_of(v: Value) -> List[String] =
+  list.filter_map(value.as_array(v) ?? [], (m) => match value.as_string(m) { ok(x) => some(x), err(_) => none })
+
+fn string_pairs(v: Value) -> List[(String, String)] =
+  list.filter_map(pairs_of(v), (p) => match value.as_string(p.1) { ok(x) => some((p.0, x)), err(_) => none })
+
+fn pair_of(xs: List[(String, String)], key: String) -> String? =
+  option.map(list.find(xs, (p) => p.0 == key), (p) => p.1)
+
+// The keys of both, the second's value where both have the key.
+fn merged_pairs(a: List[(String, String)], b: List[(String, String)]) -> List[(String, String)] = {
+  let keys = list.unique(list.map(a, (p) => p.0) + list.map(b, (p) => p.0))
+  list.map(keys, (k) => (k, or_else_opt(pair_of(b, k), pair_of(a, k)) ?? ""))
+}
+
+fn merged_value(a: Value, b: Value) -> Value = {
+  let keys = list.unique(list.map(pairs_of(a), (p) => p.0) + list.map(pairs_of(b), (p) => p.0))
+  value.object(list.map(keys, (k) => (k, or_else_opt(value.get(b, k), value.get(a, k)) ?? value.null())))
+}
+
+fn pick(a: String, b: String, c: String) -> String = if a != "" then a else if b != "" then b else c
+
+fn int_of(v: Value, key: String) -> Int? = match value.get_int(v, key) {
+  some(n) => some(n),
+  none => option.map(value.get_float(v, key), (f) => int.from_saturating(f)),
+}
+
+// Keys the provider and model objects may hold: what this reads, plus what is
+// explicitly out of scope. Any other key is named once, with no value (C-14).
+let PROVIDER_KEYS = ["baseUrl", "api", "apiKey", "headers", "compat", "models", "name"]
+let MODEL_KEYS = ["id", "name", "api", "baseUrl", "apiKey", "headers", "compat", "reasoning",
+  "thinkingLevelMap", "samplingParams", "samplingParamsByThinkingLevel", "maxTokens",
+  "contextWindow", "input", "cost", "provider", "type", "ownedBy"]
+// Chat Completions is the only API that applies compat fields; Responses reads none of
+// them. `supportsDeveloperRole` and `supportsStore` are deliberately not reported on
+// either API (Decision 6, C-14).
+let CHAT_COMPAT_KEYS = ["maxTokensField", "supportsReasoningEffort", "supportsUsageInStreaming",
+  "thinkingTokenBudgetField", "thinkingFormat"]
+let SILENT_COMPAT_KEYS = ["supportsDeveloperRole", "supportsStore"]
+
+// A note names a field and the fixed reason, never a value from the file.
+fn unused_note(pname: String, id: String, field: String) -> String =
+  pname + "/" + id + ": " + field + " is not used here"
+
+fn unsupported_note(pname: String, id: String) -> String =
+  pname + "/" + id + ": api is not an api this speaks"
+
+// The provider's settings and the model's, laid together.
+fn definition_of(pname: String, pv: Value, mv: Value) -> (Definition, List[String]) = {
+  let id = value.get_string(mv, "id") ?? ""
+  let api = pick(value.get_string(mv, "api") ?? "", value.get_string(pv, "api") ?? "", DEFAULT_API)
+  let base = pick(value.get_string(mv, "baseUrl") ?? "", value.get_string(pv, "baseUrl") ?? "", "")
+  let key = pick(value.get_string(mv, "apiKey") ?? "", value.get_string(pv, "apiKey") ?? "", "")
+  let name = pick(value.get_string(mv, "name") ?? "", id, id)
+  let compat = merged_value(value.get(pv, "compat") ?? value.object([]), value.get(mv, "compat") ?? value.object([]))
+  let format = value.get_string(compat, "thinkingFormat") ?? ""
+  var notes: List[String] = []
+  if not list.contains(APIS, api) then { list.push(notes, unsupported_note(pname, id)) }
+  for p in pairs_of(mv) {
+    if not list.contains(MODEL_KEYS, p.0) then { list.push(notes, unused_note(pname, id, p.0)) }
+  }
+  let applied_compat = if api == "openai-completions" then CHAT_COMPAT_KEYS else []
+  for p in pairs_of(compat) {
+    if not list.contains(SILENT_COMPAT_KEYS, p.0) and not list.contains(applied_compat, p.0) then {
+      list.push(notes, unused_note(pname, id, "compat." + p.0))
+    }
+  }
+  if api == "openai-completions" and format != "" and format != "openai" and format != "openrouter" then {
+    list.push(notes, unused_note(pname, id, "compat.thinkingFormat"))
+  }
+  let problem = if list.contains(APIS, api) then "" else "api is not an api this speaks"
+  (Definition {
+    provider: pname, id: id, name: name, api: api, base_url: base, api_key: key,
+    headers: merged_pairs(string_pairs(value.get(pv, "headers") ?? value.object([])), string_pairs(value.get(mv, "headers") ?? value.object([]))),
+    compat: compat,
+    max_tokens: or_else_opt(int_of(mv, "maxTokens"), int_of(pv, "maxTokens")),
+    context_window: or_else_opt(int_of(mv, "contextWindow"), int_of(pv, "contextWindow")),
+    reasoning: or_else_opt(value.get_bool(mv, "reasoning"), value.get_bool(pv, "reasoning")) ?? false,
+    levels: or_else_opt(value.get(mv, "thinkingLevelMap"), value.get(pv, "thinkingLevelMap")) ?? value.object([]),
+    sampling: or_else_opt(value.get(mv, "samplingParams"), value.get(pv, "samplingParams")) ?? value.object([]),
+    by_level: or_else_opt(value.get(mv, "samplingParamsByThinkingLevel"), value.get(pv, "samplingParamsByThinkingLevel")) ?? value.object([]),
+    inputs: strings_of(or_else_opt(value.get(mv, "input"), value.get(pv, "input")) ?? value.array([])),
+    problem: problem,
+  }, notes)
+}
+
+// A provider with no `models` is named once, and a model with no `id` cannot be asked for.
+// The file as pi writes it: its comments and trailing commas are taken out first.
+fn interpret(raw: String) -> Result[Registry, String] =
+  match json.parse(clean(raw)) {
+    err(e) => err("is not JSON: " + e),
+    ok(doc) => match value.as_object(doc) {
+      err(_) => err("is not a JSON object"),
+      ok(_) => {
+        var definitions: List[Definition] = []
+        var notes: List[String] = []
+        for row in pairs_of(value.get(doc, "providers") ?? value.object([])) {
+          let pname = row.0
+          let pv = row.1
+          for p in pairs_of(pv) {
+            if not list.contains(PROVIDER_KEYS, p.0) and p.0 != "thinkingLevelMap" and
+                p.0 != "samplingParams" and p.0 != "samplingParamsByThinkingLevel" and
+                p.0 != "reasoning" and p.0 != "maxTokens" and p.0 != "contextWindow" then
+              { list.push(notes, unused_note(pname, "", p.0)) }
+          }
+          let models = value.get_array(pv, "models") ?? []
+          if list.is_empty(models) then { list.push(notes, "provider " + pname + " has no models") }
+          for mv in models {
+            if (value.get_string(mv, "id") ?? "") == "" then { list.push(notes, "provider " + pname + " has a model with no id") }
+            else {
+              let (d, ns) = definition_of(pname, pv, mv)
+              for n in ns { list.push(notes, n) }
+              list.push(definitions, d)
+            }
+          }
+        }
+        ok(Registry { definitions: definitions, notes: notes })
+      },
+    },
+  }
+
+fn empty_registry() -> Registry = Registry { definitions: [], notes: [] }
+
+fn definitions_of(r: Result[Registry, String]) -> List[Definition] = match r {
+  ok(x) => x.definitions,
+  err(_) => [],
+}
+
+// ── Finding a model ──
+
+// Split at the first `/`: the rest is the id, spaces, `/` and `:` and all (Decision 3).
+fn split_spec(spec: String) -> (String, String) = match string.index_of(spec, "/") {
+  some(i) => (string.take(spec, i), string.drop(spec, i + 1)),
+  none => ("", spec),
+}
+
+// A definition for `provider/id`, and only for that: the case of the letters is part of it,
+// and `openai:gpt-5` is a name this does not know (spec: モデルの指定).
+fn find(definitions: List[Definition], spec: String) -> Definition? = {
+  let (p, m) = split_spec(spec)
+  if p == "" or m == "" then none
+  else list.find(definitions, (d) => d.provider == p and d.id == m)
+}
+
+fn spec_of(d: Definition) -> String = d.provider + "/" + d.id
+
+// Whether a name takes the models.json route (`provider/id`) rather than a legacy almai
+// name (`NAME:ID`, `@cf/...`, `cli/claude`, `claude`). When the file cannot be read, this
+// decides which route's diagnostic is shown, so a broken file does not stop legacy models
+// whose id happens to contain `/` (C-7, Decision 3).
+fn is_defined_spec(spec: String) -> Bool = {
+  let (p, m) = split_spec(spec)
+  p != "" and m != "" and not string.contains(p, ":") and not string.starts_with(p, "@")
+    and spec != "cli/claude"
+}
+
+// ── golemide's models (Decision 9, 10) ──
+
+// golemide reaches a defined model through almai's NAME:MODEL form: it speaks
+// openai-completions and has no place for the person's headers (C-5). Every legacy name
+// can be called.
+fn golemide_ok(d: Definition) -> Bool = d.api == "openai-completions" and list.is_empty(d.headers)
+
+fn golemide_reason(d: Definition) -> String =
+  if d.api != "openai-completions" then "its api is not one golemide can call"
+  else "its headers cannot be passed to golemide"
+
+// The name golemide would use, or why it cannot be called. When COMIDE_SOLVE_MODEL is set,
+// only that name is judged (spec: solve を使えるモデル).
+fn solve_for(spec: String, solve_set: String, ds: List[Definition]) -> Result[String, String] = {
+  let using = if solve_set != "" then solve_set else spec
+  match find(ds, using) {
+    none => ok(using),
+    some(d) => if golemide_ok(d) then ok(using)
+      else err(using + ": " + golemide_reason(d) + "; set COMIDE_SOLVE_MODEL or edit the files directly"),
+  }
+}
+
+// What golemide is told for the conversation's model, and which definitions supply its
+// credentials. Reserved provider names keep the person's own env variables untouched
+// (Decision 9); a strong model golemide cannot call falls back to the solve model (Decision 10).
+type SolveNames = { model: String, strong: String, defined: String, strong_defined: String, note: String }
+
+fn solve_names(spec: String, solve_set: String, strong_set: String, ds: List[Definition]) -> SolveNames = {
+  let using = if solve_set != "" then solve_set else spec
+  let main = find(ds, using)
+  let model = option.map(main, (d) => "awamoride:" + d.id) ?? using
+  let defined = option.map(main, (_) => using) ?? ""
+  var strong = model
+  var strong_defined = ""
+  var note = ""
+  if strong_set != "" then match solve_for(strong_set, "", ds) {
+    err(e) => { note = "COMIDE_SOLVE_STRONG_MODEL " + e + "; using " + model + " instead" },
+    ok(_) => match find(ds, strong_set) {
+      none => { strong = strong_set },
+      some(d) => if defined != "" and strong_set == defined then { strong = model }
+        else { strong = "awamoride-strong:" + d.id; strong_defined = strong_set },
+    },
+  }
+  SolveNames { model: model, strong: strong, defined: defined, strong_defined: strong_defined, note: note }
+}
+
+// ── Thinking levels ──
+
+fn level_index(level: String) -> Int = list.find_index(LEVELS, (l) => l == level) ?? -1
+
+fn known_level(level: String) -> Bool = list.contains(LEVELS, level)
+
+// The string the model's map sends for a level, or none where the map has it as null.
+fn level_value(d: Definition, level: String) -> String? = match value.get(d.levels, level) {
+  some(v) => match value.as_string(v) { ok(s) => some(s), err(_) => none },
+  none => none,
+}
+
+// A key explicitly null in the map disables the level; an omitted key leaves it usable
+// except for `xhigh` and `max`, which require an explicit mapping (pi's rule, C-8).
+fn level_allowed(d: Definition, level: String) -> Bool = match value.get(d.levels, level) {
+  some(v) => match value.as_string(v) { ok(_) => true, err(_) => false },
+  none => level != "xhigh" and level != "max",
+}
+
+// What /thinking may offer: `off` alone for a model that does not reason; otherwise the
+// levels the map allows (spec: 思考レベルの選択).
+fn available_levels(d: Definition) -> List[String] =
+  if not d.reasoning then ["off"]
+  else list.filter(LEVELS, (l) => level_allowed(d, l))
+
+// The nearest available level above, or below, or "".
+fn nearest(level: String, available: List[String], above: Bool) -> String = {
+  var best = ""
+  var best_i = 0
+  let i = level_index(level)
+  for a in available {
+    let ai = level_index(a)
+    if above then {
+      if ai > i and (best == "" or ai < best_i) then { best = a; best_i = ai }
+    } else {
+      if ai < i and (best == "" or ai > best_i) then { best = a; best_i = ai }
+    }
+  }
+  best
+}
+
+// A level the model cannot take goes to the nearest one above it, or the nearest below
+// (spec: 思考レベルの対応づけ).
+fn snap(level: String, available: List[String]) -> String = {
+  if list.contains(available, level) then level
+  else {
+    let above = nearest(level, available, true)
+    if above != "" then above
+    else {
+      let below = nearest(level, available, false)
+      if below != "" then below else level
+    }
+  }
+}
+
+// The string sent for a normal level: the map's string, or the level's own name when the
+// map omits it (pi's rule, shared by both APIs, C-8).
+fn normal_effort(d: Definition, level: String) -> String? =
+  if not d.reasoning then none
+  else match value.get(d.levels, snap(level, available_levels(d))) {
+    some(v) => match value.as_string(v) { ok(s) => some(s), err(_) => none },
+    none => some(snap(level, available_levels(d))),
+  }
+
+// What is sent for a level: an explicit null sends nothing; omitted `off` sends `none`.
+fn effort_of(d: Definition, level: String) -> String? =
+  if not d.reasoning then none
+  else if level == "off" then match value.get(d.levels, "off") {
+    some(v) => match value.as_string(v) { ok(s) => some(s), err(_) => none },
+    none => some("none"),
+  } else normal_effort(d, level)
+
+// Only sampling keys come from `samplingParams`: the structure, compat choices and limits
+// decided by the definition cannot be overwritten (C-6).
+fn safe_sampling(params: List[(String, Value)], protected: List[String]) -> List[(String, Value)] =
+  list.filter(params, (p) => not list.contains(protected, p.0))
+
+// The level a conversation starts at when nothing was asked for (pi's own default).
+fn start_level(d: Definition) -> String = snap("medium", available_levels(d))
+
+// The level actually used for a definition: the asked one snapped to what it can take,
+// or pi's default when nothing was asked (Decision 5).
+fn level_for(d: Definition, asked: String) -> String =
+  if asked == "" then start_level(d) else snap(asked, available_levels(d))
+
+// The tokens of thinking pi asks for a level, and 1024 of the answer left over. `off` sends
+// none (Decision 5).
+fn budget_of(level: String) -> Int = match level {
+  "off" => 0,
+  "minimal" => 1024,
+  "low" => 2048,
+  "medium" => 8192,
+  _ => 16384,
+}
+
+fn budget_field(d: Definition) -> String = value.get_string(d.compat, "thinkingTokenBudgetField") ?? ""
+
+// ── Reading the file ──
+
+fn models_path(home: String) -> String = home + "/.awamoride/agent/models.json"
+
+// The file as read: its path, its text as JSON, and a problem that names the path and the
+// reason ("" when it read). A file that is not there is no problem at all.
+type ModelsFile = { path: String, text: String, registry: Registry, problem: String }
+
+effect fn load() -> ModelsFile = {
+  let path = models_path(env.get("HOME") ?? "")
+  if not fs.is_file(path) then ModelsFile { path: path, text: "", registry: empty_registry(), problem: "" }
+  else match fs.read_text(path) {
+    err(e) => ModelsFile { path: path, text: "", registry: empty_registry(), problem: path + ": " + e },
+    ok(raw) => {
+      let text = clean(raw)
+      match interpret(text) {
+        err(e) => ModelsFile { path: path, text: "", registry: empty_registry(), problem: path + " " + e },
+        ok(r) => ModelsFile { path: path, text: text, registry: r, problem: "" },
+      }
+    },
+  }
+}
+
+// The definitions and the file's diagnostic from one read (Decision 2, C-7).
+type Read = { definitions: List[Definition], notes: List[String], problem: String }
+
+effect fn read() -> Read = {
+  let file = load()!
+  Read { definitions: file.registry.definitions, notes: file.registry.notes, problem: file.problem }
+}
+
+// What a conversation's models are: the definitions of the person's file, read now (Decision 2).
+effect fn definitions() -> List[Definition] = (read()!).definitions
+
+// What should be said once at startup about the file: either why it could not be read, or
+// all the unsupported apis and settings in one line, with no values in it (Decision 6's
+// spec: 使えない定義を知らせる).
+effect fn notice() -> String = {
+  let file = read()!
+  let lines = if file.problem != "" then [file.problem] else file.notes
+  list.join(list.map(lines, (l) => string.replace(string.replace(l, "\n", " "), "\r", " ")), "; ")
+}
+
+// ── The saved defaults ──
+
+// `~/.awamoride/agent/settings.json`, pi's own keys (Decision 12). Only the three keys
+// awamoride writes are read here; the file itself keeps everything pi put in it.
+type Defaults = { provider: String, model: String, thinking: String }
+
+fn empty_defaults() -> Defaults = Defaults { provider: "", model: "", thinking: "" }
+
+fn settings_path(home: String) -> String = home + "/.awamoride/agent/settings.json"
+
+fn defaults_of(raw: String) -> Result[Defaults, String] =
+  match json.parse(clean(raw)) {
+    err(e) => err("is not JSON: " + e),
+    ok(doc) => match value.as_object(doc) {
+      err(_) => err("is not a JSON object"),
+      ok(_) => ok(Defaults { provider: value.get_string(doc, "defaultProvider") ?? "",
+        model: value.get_string(doc, "defaultModel") ?? "",
+        thinking: value.get_string(doc, "defaultThinkingLevel") ?? "" }),
+    },
+  }
+
+// The file as read: its text, the defaults, and a problem that names the path (empty when
+// there is no problem). A missing file is not a problem, and is written when saved.
+type SettingsFile = { path: String, raw: String, defaults: Defaults, problem: String }
+
+effect fn load_settings() -> SettingsFile = {
+  let path = settings_path(env.get("HOME") ?? "")
+  if not fs.is_file(path) then SettingsFile { path: path, raw: "", defaults: empty_defaults(), problem: "" }
+  else match fs.read_text(path) {
+    err(e) => SettingsFile { path: path, raw: "", defaults: empty_defaults(), problem: path + ": " + e },
+    ok(raw) => match defaults_of(raw) {
+      err(e) => SettingsFile { path: path, raw: raw, defaults: empty_defaults(), problem: path + " " + e },
+      ok(d) => SettingsFile { path: path, raw: raw, defaults: d, problem: "" },
+    },
+  }
+}
+
+// Split a model name at the first `/` or `:`, keeping the case (Decision 12).
+fn split_default(spec: String) -> (String, String) = {
+  let s = string.index_of(spec, "/") ?? -1
+  let c = string.index_of(spec, ":") ?? -1
+  let at = if s < 0 then c else if c < 0 then s else int.min(s, c)
+  if at < 0 then (spec, "") else (string.take(spec, at), string.drop(spec, at + 1))
+}
+
+fn model_changes(spec: String) -> List[(String, String)] = {
+  let (p, m) = split_default(spec)
+  [("defaultProvider", p), ("defaultModel", m)]
+}
+
+fn thinking_changes(level: String) -> List[(String, String)] = [("defaultThinkingLevel", level)]
+
+// pi's `provider/model` where it is defined, and `provider:model` otherwise. `claude`
+// has no model part, and so comes back as it is.
+fn default_spec(d: Defaults, ds: List[Definition]) -> String = {
+  if d.provider == "" then ""
+  else if d.model == "" then d.provider
+  else {
+    let slash = d.provider + "/" + d.model
+    if option.is_some(find(ds, slash)) then slash else d.provider + ":" + d.model
+  }
+}
+
+// Only the named keys change; every other key and value is kept as it was read.
+fn with_changes(raw: String, changes: List[(String, String)]) -> Result[String, String] =
+  match json.parse(clean(raw)) {
+    err(e) => err("is not JSON: " + e),
+    ok(doc) => match value.as_object(doc) {
+      err(_) => err("is not a JSON object"),
+      ok(_) => ok(json.stringify_pretty(merged_value(doc, value.object(list.map(changes, (c) => (c.0, value.string(c.1))))))),
+    },
+  }
+
+// Settings saves from several conversations at once must not lose each other's keys.
+let SAVE_LOCK_WAIT_MS = 2000
+let SAVE_LOCK_POLL_MS = 20
+
+fn parent_of(path: String) -> String = match string.last_index_of(path, "/") {
+  some(i) => string.take(path, i),
+  none => ".",
+}
+
+// `mkdir` is atomic: only one saver gets the directory, and it is removed on the way out.
+effect fn take_save_lock(lock: String) -> Result[Unit, String] = {
+  let t0 = datetime.now_ms()
+  var held = false
+  while not held and datetime.now_ms() - t0 < SAVE_LOCK_WAIT_MS {
+    held = result.is_ok(process.exec("mkdir", [lock]))
+    if not held then env.sleep_ms(SAVE_LOCK_POLL_MS)
+  }
+  if held then ok(()) else err(lock + ": another save is in progress")
+}
+
+// Change only the defaults, in the same directory and by rename, so a reader never sees
+// half a file. An unreadable settings.json is never overwritten (spec: 既定の保存).
+// Read, change and replace are one critical section (C-15), and the first save makes the
+// parent directory (C-9).
+effect fn save_defaults(changes: List[(String, String)]) -> Result[Unit, String] = {
+  let path = settings_path(env.get("HOME") ?? "")
+  let parent = parent_of(path)
+  match fs.mkdir_p(parent) {
+    err(e) => err(parent + ": " + e),
+    ok(_) => match take_save_lock(path + ".lock") {
+      err(e) => err(e),
+      ok(_) => {
+        let file = load_settings()!
+        let result = if file.problem != "" then err(file.problem)
+          else match with_changes(if file.raw == "" then "{}" else file.raw, changes) {
+            err(e) => err(file.path + " " + e),
+            ok(text) => {
+              let tmp = file.path + ".tmp-" + int.to_string(datetime.now_ms())
+              match fs.write_text(tmp, text) {
+                err(e) => err(tmp + ": " + e),
+                ok(_) => match fs.rename(tmp, file.path) {
+                  err(e) => { let _ = fs.remove(tmp); err(file.path + ": " + e) },
+                  ok(_) => ok(()),
+                },
+              }
+            },
+          }
+        let _ = fs.remove(path + ".lock")
+        match result { ok(_) => ok(()), err(e) => err(e) }
+      },
+    },
+  }
+}
+
+// ── Starting a run ──
+
+let FALLBACK_MODEL = "cf:glm-5.3"
+
+// What a run starts with. `given_model` and `given_effort` say whether the person wrote a
+// flag, so a resumed conversation does not override them (spec: 起動時のモデルの優先順位,
+// Decision 13).
+type Startup = { model: String, effort: String, given_model: Bool, given_effort: Bool, note: String }
+
+// The level for a chosen model: --effort, then the resumed conversation's level when its
+// model was usable and can take that level, then the saved default for defined models,
+// then `otherwise`. The recorded level is kept across a route change (C-12, Decision 13).
+fn effort_for(ds: List[Definition], defaults: Defaults, chosen: String, flag_effort: String,
+    taken: String, taken_effort: String, taken_usable: Bool, otherwise: String) -> String =
+  if flag_effort != "" then flag_effort
+  else if taken_effort != "" and taken_usable then match find(ds, chosen) {
+    some(d) => if list.contains(available_levels(d), taken_effort) then taken_effort
+      else snap(taken_effort, available_levels(d)),
+    none => taken_effort,
+  }
+  else if option.is_some(find(ds, chosen)) and defaults.thinking != "" then defaults.thinking
+  else otherwise
+
+// The order is --model, the resumed conversation, the saved default, cf:glm-5.3; for the
+// level, --effort, the resumed conversation's level, the saved default. A saved level is
+// applied only to a model from models.json (spec: 起動時のモデルの優先順位).
+// `usable` and `why` come from the caller, which checks the endpoint, so this is pure.
+fn start_with(ds: List[Definition], defaults: Defaults, taken: String, taken_effort: String,
+    flag_model: String, flag_effort: String, usable: (String) -> Bool, why: (String) -> String) -> Result[Startup, String] = {
+  var model = ""
+  var given_model = false
+  var note = ""
+  if flag_model != "" then { model = flag_model; given_model = true }
+  else if taken != "" then {
+    if usable(taken) then model = taken
+    else { note = "the conversation's model " + taken + " cannot be used: " + why(taken) }
+  }
+  if model == "" then {
+    let saved = default_spec(defaults, ds)
+    if saved != "" then {
+      if usable(saved) then model = saved
+      else {
+        let saved_note = "the saved default " + saved + " is not available (" + why(saved) + "); starting with " + FALLBACK_MODEL
+        note = if note == "" then saved_note else note + "; " + saved_note
+      }
+    }
+    if model == "" then model = FALLBACK_MODEL
+  }
+  let defined = find(ds, model)
+  if flag_effort != "" and option.is_some(defined) and not known_level(flag_effort) then
+    err("--effort " + flag_effort + " is not a thinking level (" + list.join(LEVELS, ", ") + ")")
+  else {
+    let effort = effort_for(ds, defaults, model, flag_effort, taken, taken_effort,
+      taken != "" and usable(taken), "")
+    ok(Startup { model: model, effort: effort, given_model: given_model, given_effort: flag_effort != "", note: note })
+  }
+}
+
+// ── Tests ──
+
+fn d0() -> Definition =
+  Definition { provider: "", id: "", name: "", api: "", base_url: "", api_key: "", headers: [],
+    compat: value.object([]), max_tokens: none, context_window: none, reasoning: false,
+    levels: value.object([]), sampling: value.object([]), by_level: value.object([]), inputs: [], problem: "" }
+
+fn model_text(extra: String) -> String =
+  "{\"providers\": {\"p\": {\"baseUrl\": \"https://p/v1\", \"api\": \"openai-completions\", \"models\": [{\"id\": \"m\"" + extra + "}]}}}"
+
+test "comments and trailing commas go, and what is inside a string stays" {
+  let text = "{\n  // a note with a brace } in it\n  \"baseUrl\": \"https://x/v1\", // another\n  \"apiKey\": \"a,]b\",\n  \"models\": [\n    {\"id\": \"m\",},\n  ],\n}\n"
+  let c = clean(text)
+  assert(not string.contains(c, "a note"))
+  assert(not string.contains(c, "another"))
+  // A `//` and a `,]` inside a string are not a comment and not a trailing comma.
+  assert(string.contains(c, "\"https://x/v1\""))
+  assert(string.contains(c, "\"a,]b\""))
+  // Only the comment and the commas outside strings are gone, and what is left reads.
+  assert(result.is_ok(json.parse(c)))
+  assert_eq(clean("{\"a\": \"x//y\",}"), "{\"a\": \"x//y\"}")
+  assert_eq(clean("[1, 2 , ]"), "[1, 2  ]")
+  assert(result.is_ok(json.parse(clean("[1, 2 , ]"))))
+}
+
+fn sample() -> String =
+  "{\n" +
+  "  // a person's file, as pi writes it\n" +
+  "  \"providers\": {\n" +
+  "    \"p\": {\n" +
+  "      \"baseUrl\": \"https://p/v1\",\n" +
+  "      \"api\": \"openai-completions\",\n" +
+  "      \"apiKey\": \"$P_KEY\",\n" +
+  "      \"headers\": {\"X-A\": \"1\", \"X-B\": \"2\"},\n" +
+  "      \"compat\": {\"maxTokensField\": \"max_tokens\"},\n" +
+  "      \"models\": [\n" +
+  "        {\"id\": \"a\", \"api\": \"openai-responses\", \"reasoning\": true},\n" +
+  "        {\"id\": \"b\", \"temperature\": 0.5, \"reasoning\": true},\n" +
+  "        {\"id\": \"c\", \"api\": \"anthropic-messages\"},\n" +
+  "        {\"id\": \"d\", \"headers\": {\"X-B\": \"9\"}, \"compat\": {\"supportsReasoningEffort\": false}, \"reasoning\": true},\n" +
+  "      ],\n" +
+  "    },\n" +
+  "    \"empty\": {\"baseUrl\": \"https://e/v1\"},\n" +
+  "    \"top\": {\"baseUrl\": \"https://t/v1\", \"models\": []}\n" +
+  "  }\n" +
+  "}\n"
+
+test "the provider's settings and the model's are laid together" {
+  let r = interpret(sample()) ?? empty_registry()
+  let ds = r.definitions
+  assert_eq(list.len(ds), 4)
+  // The model's `api` wins; the provider's serves where the model has none.
+  assert_eq((find(ds, "p/a") ?? d0()).api, "openai-responses")
+  assert_eq((find(ds, "p/b") ?? d0()).api, "openai-completions")
+  assert_eq((find(ds, "p/b") ?? d0()).base_url, "https://p/v1")
+  // `headers` and `compat` are laid over key by key.
+  let d = find(ds, "p/d") ?? d0()
+  assert_eq(d.headers, [("X-A", "1"), ("X-B", "9")])
+  assert_eq(value.get_string(d.compat, "maxTokensField") ?? "", "max_tokens")
+  assert_eq(value.get_bool(d.compat, "supportsReasoningEffort") ?? true, false)
+  // A provider with no models, an api this does not speak, and a field it does not read are
+  // named -- and no note carries a value.
+  assert(list.any(r.notes, (n) => string.contains(n, "provider empty has no models")))
+  assert(list.any(r.notes, (n) => string.contains(n, "provider top has no models")))
+  assert(list.any(r.notes, (n) => string.contains(n, "p/c: api is not an api this speaks")))
+  assert(list.any(r.notes, (n) => string.contains(n, "p/b: temperature")))
+  assert(not list.any(r.notes, (n) => string.contains(n, "$P_KEY")))
+  assert(not list.any(r.notes, (n) => string.contains(n, "0.5")))
+  // A model with an api this does not speak is listed with a reason and not chosen.
+  assert_eq((find(ds, "p/c") ?? d0()).problem, "api is not an api this speaks")
+  assert_eq((find(ds, "p/a") ?? d0()).problem, "")
+}
+
+test "an empty recorded model means no successful response yet (C-13)" {
+  let ds = definitions_of(interpret(model_text(", \"reasoning\": true, \"thinkingLevelMap\": {\"high\": \"high\"}")))
+  let usable = (s: String) => s != "gone"
+  let why = (_: String) => "no such model"
+  let s = start_with(ds, empty_defaults(), "", "high", "", "", usable, why)!
+  assert_eq(s.model, FALLBACK_MODEL)
+  assert_eq(s.note, "")
+  assert_eq(s.effort, "")
+  let d = Defaults { provider: "p", model: "m", thinking: "high" }
+  let s2 = start_with(ds, d, "", "high", "", "", usable, why)!
+  assert_eq(s2.model, "p/m")
+  assert_eq(s2.note, "")
+  assert_eq(s2.effort, "high")
+}
+
+test "a model is found by provider and id, exactly" {
+  let text = "{\"providers\": {\"Local\": {\"baseUrl\": \"http://l/v1\", \"models\": [\n" +
+    "{\"id\": \"Qwen3.8 Flash Next\"}, {\"id\": \"gpt-5\"}]},\n" +
+    "\"my_openrouter\": {\"baseUrl\": \"https://o/v1\", \"models\": [{\"id\": \"stealth/tinsel-alpha\"}]},\n" +
+    "\"openai\": {\"baseUrl\": \"https://a/v1\", \"models\": [{\"id\": \"gpt-5\"}]}}}"
+  let ds = definitions_of(interpret(text))
+  assert_eq(list.len(ds), 4)
+  // A space and a `/` inside the id are part of it.
+  assert(option.is_some(find(ds, "Local/Qwen3.8 Flash Next")))
+  assert(option.is_some(find(ds, "my_openrouter/stealth/tinsel-alpha")))
+  // The case of the letters is part of it, and so is a space that is not there.
+  assert(option.is_none(find(ds, "local/Qwen3.8 Flash Next")))
+  assert(option.is_none(find(ds, "Local/Qwen3.8 flash next")))
+  assert(option.is_none(find(ds, "Local/ Qwen3.8 Flash Next")))
+  assert(option.is_none(find(ds, "Local/Qwen3.8 Flash Next ")))
+  // A `:` name is a name this does not know, and so is a model with nothing after the `/`.
+  assert(option.is_none(find(ds, "openai:gpt-5")))
+  assert(option.is_none(find(ds, "openai/")))
+  assert(option.is_none(find(ds, "Local")))
+  assert_eq(spec_of(find(ds, "Local/Qwen3.8 Flash Next") ?? d0()), "Local/Qwen3.8 Flash Next")
+}
+
+test "whether golemide can call a model, and the names it is given" {
+  let text = "{\"providers\": {\"p\": {\"baseUrl\": \"https://p/v1\", \"api\": \"openai-completions\", \"models\": [\n" +
+    "{\"id\": \"chat\"}, {\"id\": \"resp\", \"api\": \"openai-responses\"}," +
+    "{\"id\": \"hdr\", \"headers\": {\"X-A\": \"1\"}}]}}}"
+  let ds = definitions_of(interpret(text))
+  // Two apis and headers under one provider.
+  assert_eq(solve_for("p/chat", "", ds), ok("p/chat"))
+  assert_eq(solve_for("p/resp", "", ds), err("p/resp: its api is not one golemide can call; set COMIDE_SOLVE_MODEL or edit the files directly"))
+  assert_eq(solve_for("p/hdr", "", ds), err("p/hdr: its headers cannot be passed to golemide; set COMIDE_SOLVE_MODEL or edit the files directly"))
+  // Legacy names are always callable.
+  assert_eq(solve_for("cf:glm-5.3", "", ds), ok("cf:glm-5.3"))
+  // COMIDE_SOLVE_MODEL decides alone.
+  assert_eq(solve_for("p/resp", "cf:glm-5.3", ds), ok("cf:glm-5.3"))
+  assert(result.is_err(solve_for("p/chat", "p/resp", ds)))
+  // Defined models get reserved names; a distinct defined strong model gets its own.
+  let n1 = solve_names("p/chat", "", "", ds)
+  assert_eq(n1.model, "awamoride:chat")
+  assert_eq(n1.strong, "awamoride:chat")
+  assert_eq(n1.defined, "p/chat")
+  assert_eq(n1.strong_defined, "")
+  assert_eq(n1.note, "")
+  let n2 = solve_names("cf:glm-5.3", "", "p/chat", ds)
+  assert_eq(n2.strong, "awamoride-strong:chat")
+  assert_eq(n2.strong_defined, "p/chat")
+  // A strong model golemide cannot call falls back to the solve model, with a note.
+  let n3 = solve_names("cf:glm-5.3", "", "p/resp", ds)
+  assert_eq(n3.strong, "cf:glm-5.3")
+  assert(string.contains(n3.note, "COMIDE_SOLVE_STRONG_MODEL"))
+  assert(string.contains(n3.note, "p/resp"))
+}
+
+test "the levels a model can think at, and what is sent for one" {
+  let d1 = find(definitions_of(interpret(model_text(", \"reasoning\": true, \"thinkingLevelMap\": {\"off\": null, \"minimal\": null, \"low\": \"low\", \"medium\": \"medium\", \"high\": \"high\", \"xhigh\": null, \"max\": \"max\"}"))), "p/m") ?? d0()
+  assert_eq(available_levels(d1), ["low", "medium", "high", "max"])
+  // A level that is not there goes to the nearest one above, or the nearest below.
+  assert_eq(snap("xhigh", available_levels(d1)), "max")
+  assert_eq(snap("minimal", available_levels(d1)), "low")
+  assert_eq(snap("off", available_levels(d1)), "low")
+  assert_eq(snap("high", available_levels(d1)), "high")
+  assert_eq(effort_of(d1, "high"), some("high"))
+  assert_eq(effort_of(d1, "xhigh"), some("max"))
+  assert_eq(start_level(d1), "medium")
+  // A model that does not reason can only be `off`, and sends nothing.
+  let d2 = find(definitions_of(interpret(model_text(""))), "p/m") ?? d0()
+  assert_eq(available_levels(d2), ["off"])
+  assert_eq(effort_of(d2, "high"), none)
+  // A reasoning model with no map: everything below `xhigh`.
+  let d3 = find(definitions_of(interpret(model_text(", \"reasoning\": true"))), "p/m") ?? d0()
+  assert_eq(available_levels(d3), ["off", "minimal", "low", "medium", "high"])
+  assert_eq(effort_of(d3, "high"), some("high"))
+  assert_eq(start_level(d3), "medium")
+  // The tokens of thinking, and 1024 of the answer left over.
+  assert_eq(budget_of("off"), 0)
+  assert_eq(budget_of("minimal"), 1024)
+  assert_eq(budget_of("low"), 2048)
+  assert_eq(budget_of("medium"), 8192)
+  assert_eq(budget_of("high"), 16384)
+  assert_eq(budget_of("xhigh"), 16384)
+  assert_eq(budget_of("max"), 16384)
+  assert(known_level("xhigh") and not known_level("highest"))
+}
+
+test "the person's file is read, and a project's own copy is not" {
+  let dir = fs.create_temp_dir("comide-registry")!
+  let home = dir + "/home"
+  fs.mkdir_p(home + "/.awamoride/agent")!
+  let saved = env.get("HOME") ?? ""
+  env.set("HOME", home)!
+  // Nothing there: empty, and no problem.
+  let none_ = load()!
+  assert_eq(none_.text, "")
+  assert_eq(none_.problem, "")
+  assert_eq(none_.path, models_path(home))
+  // Broken: the place and the reason.
+  fs.write_text(models_path(home), "{\"providers\": ")!
+  let broken = load()!
+  assert_eq(broken.text, "")
+  assert(string.contains(broken.problem, models_path(home)))
+  assert(string.len(broken.problem) > string.len(models_path(home)))
+  // Comments and a trailing comma are read as pi writes them.
+  fs.write_text(models_path(home), "{\n  // mine\n  \"providers\": {\"p\": {\"baseUrl\": \"https://p/v1\", \"models\": [{\"id\": \"m\"},],}},\n}\n")!
+  let read = load()!
+  assert_eq(read.problem, "")
+  assert_eq(list.len(definitions_of(interpret(read.text))), 1)
+  // A file that is only in the project is not read.
+  fs.remove_all(home + "/.awamoride")!
+  fs.mkdir_p(dir + "/project/.awamoride/agent")!
+  fs.write_text(dir + "/project/.awamoride/agent/models.json", "{\"providers\": {\"p\": {\"models\": [{\"id\": \"m\"}]}}}")!
+  let here = load()!
+  assert_eq(here.text, "")
+  assert_eq(here.problem, "")
+  env.set("HOME", saved)!
+  fs.remove_all(dir)!
+}
+
+test "the saved defaults keep the other keys, and broken files are left alone" {
+  let dir = fs.create_temp_dir("comide-settings")!
+  let home = dir + "/home"
+  fs.mkdir_p(home + "/.awamoride/agent")!
+  let saved = env.get("HOME") ?? ""
+  env.set("HOME", home)!
+  let definitions = definitions_of(interpret(model_text(""))) + [find(definitions_of(interpret("{\"providers\": {\"Local\": {\"models\": [{\"id\": \"Qwen3.8 Flash Next\"}]}}}")), "Local/Qwen3.8 Flash Next") ?? d0()]
+  // Nothing there: writing makes the file, and preserves what pi put in it.
+  fs.write_text(settings_path(home), "{\n  // pi's own settings\n  \"enabledModels\": [\"p/m\",],\n}")!
+  save_defaults(model_changes("cf:glm-5.3") + thinking_changes("high"))!
+  let raw = fs.read_text(settings_path(home))!
+  let doc = json.parse(clean(raw)) ?? value.null()
+  assert_eq(value.get_string(doc, "defaultProvider") ?? "", "cf")
+  assert_eq(value.get_string(doc, "defaultModel") ?? "", "glm-5.3")
+  assert_eq(value.get_string(doc, "defaultThinkingLevel") ?? "", "high")
+  assert_eq(value.get_array(doc, "enabledModels") ?? [], [value.string("p/m")])
+  let d = load_settings()!.defaults
+  assert_eq(default_spec(d, definitions), "cf:glm-5.3")
+  // `claude` has no model part.
+  save_defaults(model_changes("claude"))!
+  assert_eq(load_settings()!.defaults.model, "")
+  assert_eq(default_spec(load_settings()!.defaults, definitions), "claude")
+  assert_eq(value.get_string(json.parse(fs.read_text(settings_path(home))!) ?? value.null(), "defaultThinkingLevel") ?? "", "high")
+  // A defined model with spaces round trips through provider/model.
+  save_defaults(model_changes("Local/Qwen3.8 Flash Next"))!
+  assert_eq(default_spec(load_settings()!.defaults, definitions), "Local/Qwen3.8 Flash Next")
+  // A broken file is not overwritten, and the reason is given.
+  fs.write_text(settings_path(home), "{\"broken\":")!
+  match save_defaults(model_changes("cf:glm-5.3")) {
+    err(e) => assert(string.contains(e, settings_path(home))),
+    ok(_) => assert(false),
+  }
+  assert_eq(fs.read_text(settings_path(home))!, "{\"broken\":")
+  assert(load_settings()!.problem != "")
+  env.set("HOME", saved)!
+  fs.remove_all(dir)!
+}
+
+// Whether writing `spec` as the default will read back as that same name (S-2). If a
+// `provider/model` definition with the same key exists, the legacy `provider:model`
+// reads back as the defined model, so saving it would not restore the choice.
+fn can_save_default(spec: String, ds: List[Definition]) -> Bool = {
+  let (p, m) = split_default(spec)
+  default_spec(Defaults { provider: p, model: m, thinking: "" }, ds) == spec
+}
+
+test "a legacy model with a same-named definition cannot be saved as default (S-2)" {
+  let dir = fs.create_temp_dir("comide-default")!
+  let home = dir + "/home"
+  fs.mkdir_p(home + "/.awamoride/agent")!
+  let saved = env.get("HOME") ?? ""
+  env.set("HOME", home)!
+  let ds = definitions_of(interpret("{\"providers\": {\"P\": {\"baseUrl\": \"https://p/v1\", \"models\": [{\"id\": \"m\"}]}}}"))
+  assert(not can_save_default("P:m", ds))
+  assert(can_save_default("P/m", ds))
+  assert(can_save_default("P:m", []))
+  assert(can_save_default("cf:glm-5.3", ds))
+  // The guard keeps settings.json untouched for P:m, and allows P/m.
+  fs.write_text(settings_path(home), "{\"defaultProvider\": \"Other\", \"defaultModel\": \"x\"}")!
+  let before = fs.read_text(settings_path(home))!
+  if can_save_default("P:m", ds) then { let _ = save_defaults(model_changes("P:m"))! } else ()
+  assert_eq(fs.read_text(settings_path(home))!, before)
+  if can_save_default("P/m", ds) then { let _ = save_defaults(model_changes("P/m"))! } else ()
+  assert_eq(default_spec(load_settings()!.defaults, ds), "P/m")
+  env.set("HOME", saved)!
+  fs.remove_all(dir)!
+}
+
+test "the starting model and level follow the priority order" {
+  let ds = definitions_of(interpret(sample()))
+  let saved = Defaults { provider: "p", model: "a", thinking: "high" }
+  let ok_ = (spec: String) => true
+  let no_reason = (spec: String) => "no key"
+  // Nothing given: the saved default and its saved level.
+  let s0 = start_with(ds, saved, "", "", "", "", ok_, no_reason) ?? Startup { model: "", effort: "", given_model: false, given_effort: false, note: "" }
+  assert_eq(s0.model, "p/a")
+  assert_eq(s0.effort, "high")
+  assert(not s0.given_model)
+  // --model wins over the saved default, and does not change it. The saved level still
+  // applies when the new model is defined.
+  let s1 = start_with(ds, saved, "", "", "p/d", "", ok_, no_reason) ?? s0
+  assert_eq(s1.model, "p/d")
+  assert_eq(s1.effort, "high")
+  assert(s1.given_model)
+  // A resumed conversation wins over the saved default, including its level.
+  let s2 = start_with(ds, saved, "p/a", "medium", "", "", ok_, no_reason) ?? s0
+  assert_eq(s2.model, "p/a")
+  assert_eq(s2.effort, "medium")
+  // --model and --effort win over a resumed conversation.
+  let s3 = start_with(ds, saved, "p/a", "medium", "cf:glm-5.3", "low", ok_, no_reason) ?? s0
+  assert_eq(s3.model, "cf:glm-5.3")
+  assert_eq(s3.effort, "low")
+  assert(s3.given_model and s3.given_effort)
+  // The saved thinking level is not sent to a legacy model (Decision 5).
+  let s4 = start_with(ds, saved, "", "", "cf:glm-5.3", "", ok_, no_reason) ?? s0
+  assert_eq(s4.effort, "")
+  // A level for a defined model must have a level's name; a legacy name takes anything.
+  match start_with(ds, saved, "", "", "p/a", "hard", ok_, no_reason) {
+    err(e) => assert(string.contains(e, "--effort hard")),
+    ok(_) => assert(false),
+  }
+  assert_eq((start_with(ds, saved, "", "", "cf:glm-5.3", "hard", ok_, no_reason) ?? s0).effort, "hard")
+  // A saved default that has disappeared falls back once, with a note.
+  let gone = Defaults { provider: "p", model: "vanished", thinking: "high" }
+  let only_p = (spec: String) => option.is_some(find(ds, spec))
+  let s5 = start_with(ds, gone, "", "", "", "", only_p, no_reason) ?? s0
+  assert_eq(s5.model, FALLBACK_MODEL)
+  assert_eq(s5.effort, "")
+  assert(string.contains(s5.note, "p:vanished"))
+  assert(string.contains(s5.note, FALLBACK_MODEL))
+  // A resumed conversation whose model is gone goes to the saved default, with a note.
+  let s6 = start_with(ds, saved, "p/vanished", "high", "", "", only_p, no_reason) ?? s0
+  assert_eq(s6.model, "p/a")
+  assert_eq(s6.effort, "high")
+  assert(string.contains(s6.note, "p/vanished"))
+  // When both the resumed model and the saved default are gone, cf:glm-5.3 is left.
+  let s7 = start_with(ds, gone, "p/vanished", "high", "", "", only_p, no_reason) ?? s0
+  assert_eq(s7.model, FALLBACK_MODEL)
+  assert_eq(s7.effort, "")
+  assert(string.contains(s7.note, "p/vanished"))
+}

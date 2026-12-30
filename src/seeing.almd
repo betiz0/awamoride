@@ -64,12 +64,12 @@ effect fn look(s: toolkit.Setup, a: Value) -> toolkit.ToolResult = {
 }
 
 effect fn seen(name: String, messages_: List[Value], scratch: String) -> Result[model.Reply, String] =
-  match model.start(name, messages_, [], 2000, "", scratch) {
+  match model.start(name, messages_, [], 2000, "", scratch, 0, false) {
     err(e) => err(e),
     ok(c) => {
       let t0 = datetime.now_ms()
       while not model.is_done(c)! and datetime.now_ms() - t0 < WAIT_MS { env.sleep_ms(100) }
       if not model.is_done(c)! then { model.abandon(c)!; err("no answer within " + int.to_string(WAIT_MS / 1000) + " s") }
-      else model.settle(c)
+      else model.settle(c, [])
     },
   }

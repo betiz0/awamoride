@@ -30,6 +30,64 @@ test "the menu moves with the arrows, wraps, and takes a digit or Esc" {
   assert_eq(editor.menu_key(term.Key { kind: "char", text: "9" }, 1, 3), (1, none))
 }
 
+test "a pick filters on what was typed, and goes back when erased" {
+  let items = [
+    editor.Item { label: "my_hyper/gpt-6-luna", value: "my_hyper/gpt-6-luna", search: "my_hyper gpt-6-luna Luna", note: "", enabled: true },
+    editor.Item { label: "my_hyper/glm-5.3", value: "my_hyper/glm-5.3", search: "my_hyper glm-5.3 GLM", note: "", enabled: true },
+    editor.Item { label: "Bad/no", value: "Bad/no", search: "Bad no", note: "anthropic-messages is not an api this speaks", enabled: false },
+  ]
+  let p0 = editor.Pick { items: items, written: "", sel: 0 }
+  assert_eq(list.len(editor.rows_of(items, "")), 3)
+  // Filtering matches provider, id and name, case-insensitively.
+  // A filtered list narrows to one row, so Enter picks it at its original place.
+  let p1 = editor.pick_key(term.Key { kind: "char", text: "luna" }, p0).0
+  assert_eq(p1.written, "luna")
+  assert_eq(editor.pick_key(term.key("enter"), p1).1, some(editor.Picked { kind: "enter", at: 0 }))
+  let named = editor.pick_key(term.Key { kind: "paste", text: "GLM" }, p0).0
+  assert_eq(list.map(editor.rows_of(items, named.written), (r) => r.at), [1])
+  // Erasing goes back to the whole list.
+  var erased = p1
+  for _ in [0, 1, 2, 3] { erased = editor.pick_key(term.key("backspace"), erased).0 }
+  assert_eq(erased.written, "")
+  assert_eq(list.len(editor.rows_of(items, erased.written)), 3)
+  // No match: nothing is chosen on Enter, and ↑↓ stay put.
+  let none_ = editor.pick_key(term.Key { kind: "char", text: "z" }, p0).0
+  assert_eq(editor.rows_of(items, none_.written), [])
+  assert_eq(editor.pick_key(term.key("down"), none_), (editor.Pick { ...none_, sel: 0 }, none))
+  assert_eq(editor.pick_key(term.key("enter"), none_).1, none)
+  assert_eq(editor.pick_key(term.key("esc"), none_).1, some(editor.Picked { kind: "esc", at: -1 }))
+}
+
+test "a pick scrolls to keep the selection in view" {
+  let rows = list.map([0, 1, 2, 3, 4, 5, 6], (i) => editor.Row { at: i, label: int.to_string(i), note: "", enabled: true })
+  assert_eq(list.map(editor.window_of(rows, 0, 3), (r) => (r.1).at), [0, 1, 2])
+  assert_eq(list.map(editor.window_of(rows, 2, 3), (r) => (r.1).at), [0, 1, 2])
+  assert_eq(list.map(editor.window_of(rows, 3, 3), (r) => (r.1).at), [1, 2, 3])
+  assert_eq(list.map(editor.window_of(rows, 6, 3), (r) => (r.1).at), [4, 5, 6])
+  assert_eq(list.map(editor.window_of(rows, 0, 20), (r) => (r.1).at), [0, 1, 2, 3, 4, 5, 6])
+}
+
+test "a pick moves with ↑↓ and refuses a row that cannot be chosen" {
+  let items = [
+    editor.Item { label: "first", value: "first", search: "first", note: "", enabled: true },
+    editor.Item { label: "second", value: "second", search: "second", note: "no key", enabled: false },
+    editor.Item { label: "third", value: "third", search: "third", note: "", enabled: true },
+  ]
+  let p0 = editor.Pick { items: items, written: "", sel: 0 }
+  let p1 = editor.pick_key(term.key("down"), p0).0
+  assert_eq(p1.sel, 1)
+  // Enter and Ctrl+S do nothing on a row with a reason.
+  assert_eq(editor.pick_key(term.key("enter"), p1).1, none)
+  assert_eq(editor.pick_key(term.Key { kind: "ctrl", text: "s" }, p1).1, none)
+  let p2 = editor.pick_key(term.key("down"), p1).0
+  assert_eq(p2.sel, 2)
+  assert_eq(editor.pick_key(term.key("down"), p2).0.sel, 0)
+  assert_eq(editor.pick_key(term.key("up"), p0).0.sel, 2)
+  assert_eq(editor.pick_key(term.key("enter"), p2).1, some(editor.Picked { kind: "enter", at: 2 }))
+  assert_eq(editor.pick_key(term.Key { kind: "ctrl", text: "s" }, p2).1, some(editor.Picked { kind: "save", at: 2 }))
+  assert_eq(editor.pick_key(term.Key { kind: "ctrl", text: "c" }, p2).1, some(editor.Picked { kind: "esc", at: -1 }))
+}
+
 test "history comes back with ↑ and the unsent text with ↓" {
   let h = ["first", "second"]
   let b = editor.Box { ed: textbox.of("draft"), history_at: 2, draft: "", armed: false }

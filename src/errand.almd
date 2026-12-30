@@ -15,6 +15,7 @@
 import env
 import fs
 import json
+import process
 import self.envfile
 import self.exchange
 import self.gate
@@ -22,6 +23,8 @@ import self.charge
 import self.said
 import self.shell
 import self.talk
+import self.model
+import self.registry
 
 let USAGE = """
 comide errand TASK [--ask writing|tool] [--model M] [--root DIR] [--max-steps N]
@@ -87,7 +90,7 @@ effect fn run_tool(g: gate.Gate, sh: shell.Shell, c: exchange.Call) -> (shell.Sh
     },
   }
 
-effect fn work(g: gate.Gate, sh0: shell.Shell, task: String, model: String, root: String, max_steps: Int, max_tokens: Int, log_dir: String) -> Int = {
+effect fn work(g: gate.Gate, sh0: shell.Shell, task: String, model: String, effort: String, root: String, max_steps: Int, max_tokens: Int, log_dir: String) -> Int = {
   var sh = sh0
   let tools = [shell.definition()]
   var messages = [exchange.message("system", string.trim(charge.system_prompt(root))), exchange.message("user", task)]
@@ -103,7 +106,7 @@ effect fn work(g: gate.Gate, sh0: shell.Shell, task: String, model: String, root
       eprintln("\nstopped after " + int.to_string(steps) + " model calls (--max-steps)")
       code = 3
       done = true
-    } else match talk.ask(steps + 1, model, messages, tools, max_tokens) {
+    } else match talk.ask(steps + 1, model, messages, tools, max_tokens, effort) {
       err(e) => {
         eprintln("\nthe model call failed: " + e)
         code = 1
@@ -114,7 +117,7 @@ effect fn work(g: gate.Gate, sh0: shell.Shell, task: String, model: String, root
         steps = steps + 1
         spent = spent + r.usd
         list.push(records, charge.step_record(steps, r))
-        let calls = exchange.with_ids(r.calls, steps)
+        let calls = exchange.with_ids(r.calls, steps, exchange.used_ids(messages))
         list.push(messages, exchange.assistant_message(as_kept(r)!, calls))
         record(log_dir, records, spent, messages)!
         match charge.next(r, cut, worked, confirmed) {
@@ -183,7 +186,7 @@ effect fn run_orders(g: gate.Gate, sh0: shell.Shell, orders: List[said.Order]) -
   (sh, if list.is_empty(parts) then charge.NOTHING_NOTE else list.join(parts, "\n\n"))
 }
 
-effect fn work_written(g: gate.Gate, sh0: shell.Shell, task: String, model: String, root: String, max_steps: Int, max_tokens: Int, log_dir: String) -> Int = {
+effect fn work_written(g: gate.Gate, sh0: shell.Shell, task: String, model: String, effort: String, root: String, max_steps: Int, max_tokens: Int, log_dir: String) -> Int = {
   var sh = sh0
   var survey = ""
   if on("COMIDE_SURVEY")! then {
@@ -214,19 +217,20 @@ effect fn work_written(g: gate.Gate, sh0: shell.Shell, task: String, model: Stri
     } else if checking and steps - check_from >= charge.CHECK_STEPS then {
       eprintln("\n  the check has taken " + int.to_string(charge.CHECK_STEPS) + " replies; the work stands as it is")
       done = true
-    } else match talk.ask(steps + 1, model, messages, [], max_tokens) {
+    } else match talk.ask_written(steps + 1, model, messages, [], max_tokens, effort) {
       err(e) => {
         eprintln("\nthe model call failed: " + e)
         code = 1
         done = true
       },
-      ok(r) => {
+      ok(w) => {
+        let r = w.reply
         steps = steps + 1
         spent = spent + r.usd
         list.push(records, charge.step_record(steps, r))
         list.push(messages, exchange.assistant_message(as_kept(r)!, []))
         record(log_dir, records, spent, messages)!
-        match said.read(r.content) {
+        match w.said {
           err(reason) => {
             eprintln("\n  the reply could not be read (" + reason + "); nothing was run")
             let (now, what) = charge.after_unread(unread, r.content, reason, r.finish == "length")
@@ -311,13 +315,22 @@ effect fn cli(args: List[String]) -> Int = {
         1
       },
       ok((sh, g)) => {
-        let model = charge.opt(rest, "--model") ?? "cf:glm-5.3"
+        // The same starting order as a conversation: --model, then the saved default,
+        // then cf:glm-5.3 (spec: 起動時のモデルの優先順位).
+        let startup = model.starting(charge.opt(rest, "--model") ?? "", "", "", "",
+          (registry.load_settings()!).defaults)
+        let started = match startup {
+          err(e) => { eprintln(e); process.exit(2)! },
+          ok(s) => s,
+        }
+        if started.note != "" then eprintln("  " + started.note)
+        let talk_model = started.model
         let max_steps = int.parse(charge.opt(rest, "--max-steps") ?? "") ?? 200
         let max_tokens = int.parse(string.trim(env.get("COMIDE_MAX_TOKENS") ?? "")) ?? 65536
         let log_dir = string.trim(env.get("COMIDE_LOG_DIR") ?? "")
         let ask = charge.opt(rest, "--ask") ?? "writing"
-        if ask == "tool" then work(g, sh, task, model, root, max_steps, max_tokens, log_dir)!
-        else if ask == "writing" then work_written(g, sh, task, model, root, max_steps, max_tokens, log_dir)!
+        if ask == "tool" then work(g, sh, task, talk_model, started.effort, root, max_steps, max_tokens, log_dir)!
+        else if ask == "writing" then work_written(g, sh, task, talk_model, started.effort, root, max_steps, max_tokens, log_dir)!
         else {
           eprintln("no way of asking named " + ask + ": writing or tool")
           2

@@ -80,17 +80,108 @@ The conversation's model is `--model PROVIDER:MODEL` (or `/model`):
 | `NAME:MODEL` | any other OpenAI-compatible service: `NAME_BASE_URL` and `NAME_API_KEY` |
 | `claude`, `claude:opus` | Claude Code's `claude -p` on your Claude login; comide runs the tools |
 
-`--effort LEVEL` is sent as written to whichever service the model runs on (`claude -p`
-takes none). One call may take `$COMIDE_CALL_TIMEOUT_S` seconds (default 900) and send
-nothing for `$COMIDE_CALL_IDLE_S` (default 120); raise both for a slow model on your own
-machine.
+`--effort LEVEL` is sent as written to a `PROVIDER:MODEL` above (`claude -p` takes none).
+One call may take `$COMIDE_CALL_TIMEOUT_S` seconds (default 900) and send nothing for
+`$COMIDE_CALL_IDLE_S` (default 120); raise both for a slow model on your own machine.
 
-`solve` runs on golemide's own models unless `COMIDE_SOLVE_MODEL` (and
-`COMIDE_SOLVE_STRONG_MODEL`) name others, in the same form; its line says which model did
-the work. A `solve` may take `COMIDE_SOLVE_TIMEOUT_S` seconds (default 300), and golemide
-0.4.0 or later stops in time to say how far it got. With `claude`, comide turns
-off Claude Code's tools, settings, hooks and MCP servers; your global `CLAUDE.md` and
-memory are still read.
+## Models in `models.json`
+
+Besides the names above, awamoride reads pi's `models.json` at
+`~/.awamoride/agent/models.json`. A project's own `.awamoride/agent/models.json` is never
+read, because `apiKey` may name a command to run. To share pi's models, link the file:
+
+```sh
+mkdir -p ~/.awamoride/agent && ln -s ~/.pi/agent/models.json ~/.awamoride/agent/models.json
+```
+
+`//` comments and trailing commas are accepted as pi writes them, and the file is read again
+on every call, so edits take effect without restarting. A model is named `provider/id`
+(case-sensitive; everything after the first `/` is the id) and can be passed to `--model` or
+`/model`:
+
+```json
+{
+  // pi's format, with comments and trailing commas
+  "providers": {
+    "my_hyper": {
+      "baseUrl": "https://api.example.com/v1",
+      "api": "openai-completions",
+      "apiKey": "$MY_KEY",
+      "headers": {"X-Client": "awamoride"},
+      "samplingParams": {"temperature": 0.7},
+      "models": [
+        {"id": "glm-5.3", "name": "GLM 5.3", "reasoning": true,
+          "thinkingLevelMap": {"high": "high"},
+          "samplingParamsByThinkingLevel": {"high": {"top_p": 0.9}}},
+        {"id": "gpt-6-luna", "api": "openai-responses", "maxTokens": 8192,
+          "contextWindow": 32768},
+      ],
+    },
+  },
+}
+```
+
+`comide --list-models` prints the usable `provider/id` names, one per line, and exits
+without calling a model. The `api` field may be `openai-completions` or `openai-responses`;
+formats are chosen by `api`, not by the model's name. A model's `api`, `baseUrl`, `maxTokens`,
+`contextWindow`, `reasoning`, `thinkingLevelMap`, `samplingParams`,
+`samplingParamsByThinkingLevel` and `input` win over the provider's value as a whole; only
+`headers` and `compat` are merged key by key (the model wins on a shared key). Separately,
+`samplingParamsByThinkingLevel` is laid key by key over `samplingParams` for the level in
+use, and cannot change the model, output limit or compatibility fields. The compatibility fields read are `compat.maxTokensField`, `compat.supportsReasoningEffort`,
+`compat.supportsUsageInStreaming`, `compat.thinkingTokenBudgetField`, and
+`compat.thinkingFormat` (`openai` and `openrouter`). Where `maxTokensField` and
+`supportsReasoningEffort` are absent, they follow the host (x.ai, z.ai, Moonshot, Together,
+NVIDIA, Cloudflare gateway, DeepSeek, Chutes). Unsupported apis and settings are named once
+at startup, in one line and without their values.
+
+In `apiKey` and `headers`, `$NAME` and `${NAME}` read an environment variable, `$$` and `$!`
+give a literal `$` and `!`, and a value starting with `!` is a command whose stdout is used
+(it runs when a request is sent, with a 10 s limit; listing models runs no command). Without
+`apiKey` no Authorization header is sent, which is what local servers want. Resolved values
+never appear on screen, in session records or in errors, and `--confined` cannot read
+`~/.awamoride/agent`.
+
+The default model and thinking level are saved in `~/.awamoride/agent/settings.json` under
+pi's keys `defaultProvider`, `defaultModel` and `defaultThinkingLevel` (`Ctrl+S` in `/model`
+or `/thinking`); other keys in that file are kept. At startup the model is `--model`, then the
+resumed conversation's model, then the saved default, then `cf:glm-5.3`; the level is
+`--effort`, then the conversation's level, then the saved default (defined models only).
+`--model` wins over a resumed conversation and does not change the saved default. Resuming
+(`--continue`, `--resume`, `/resume`) now restores the conversation's model and thinking
+level too: for a record with no level, a model defined in `models.json` follows the saved
+default (`defaultThinkingLevel`) while a legacy model follows its usual default, and a model
+that has gone is named with the reason while the conversation's contents stay.
+
+In a conversation, `/model` with no argument opens a list of the current model and all
+defined models (outside a terminal it prints the current model and the usable names).
+Type to filter on provider, id or `name`; ↑↓ to move; Enter switches for this conversation,
+`Ctrl+S` switches and saves it as the default, and Esc cancels. Models with an unsupported
+`api` or missing credentials are shown dimmed with the reason and cannot be chosen.
+`/model PROVIDER/ID` switches directly. The line under the input box and `/status` show
+the model and the thinking level actually in use.
+
+`/thinking [LEVEL]` changes the thinking level for this conversation; with no argument on
+a terminal it opens the same kind of list, and `Ctrl+S` saves `defaultThinkingLevel`.
+A defined model offers only the levels its `reasoning` and `thinkingLevelMap` allow
+(`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`); when you switch to a model
+that cannot take your level, it is moved to the nearest one above it (or below when there
+is none above) and the actual level is shown. On a `PROVIDER:MODEL` name, `/thinking LEVEL`
+sends the same value as `--effort LEVEL`.
+
+`solve` runs on the conversation's model when golemide can call it: a `PROVIDER:MODEL`
+name, or a `models.json` model whose `api` is `openai-completions` and that has no
+`headers`. On an `openai-responses` model (or one with `headers`), `solve` is not shown and
+the conversation's model edits the files directly with `edit` and `write`; setting
+`COMIDE_SOLVE_MODEL` names a different model for `solve` and decides the condition on its
+own, in the same form. `COMIDE_SOLVE_STRONG_MODEL` names the strong one; if golemide
+cannot call it, the solve model is used instead. For a `models.json` model, comide passes
+its address, id and credentials to golemide by a temporary 0600 file, so they stay off the
+command line — but `samplingParams` and the thinking level are not passed to golemide.
+Its line says which model did the work. A `solve` may take `COMIDE_SOLVE_TIMEOUT_S`
+seconds (default 300), and golemide 0.4.0 or later stops in time to say how far it got.
+With `claude`, comide turns off Claude Code's tools, settings, hooks and MCP servers; your
+global `CLAUDE.md` and memory are still read.
 
 Optional: [hew](https://github.com/O6lvl4/hew), [gramide](https://github.com/O6lvl4/gramide)
 and [ctxgate](https://github.com/O6lvl4/ctxgate) on `PATH` for reading, mapping and
@@ -154,10 +245,11 @@ They are looked for in `.claude/skills` and `.agents/skills` in the project, the
 ## Long conversations
 
 Old tool output is cut to its opening lines as a conversation grows. When that is not
-enough, and a call's input passes `$COMIDE_COMPACT_TOKENS` (default 120,000), the
-conversation is replaced by a note about it: what was asked, what was decided, what
-was found, what was changed, what was under way. The request being worked on is put
-back word for word, and the work goes on. `/compact` does it on demand.
+enough, and a call's input passes `$COMIDE_COMPACT_TOKENS` (default 120,000, or 75% of
+the model's `contextWindow` when that is smaller), the conversation is replaced by a note
+about it: what was asked, what was decided, what was found, what was changed, what was
+under way. The request being worked on is put back word for word, and the work goes on.
+`/compact` does it on demand, and `/context` shows the threshold now in use.
 
 The note is written by `$COMIDE_SUMMARY_MODEL`, the conversation's model unless set.
 Exact tool output from before the note is gone, and the model is told to look again.
@@ -170,9 +262,10 @@ Every conversation is kept after each request, in `~/.comide/sessions/`, under t
 project's path. `comide --continue` goes on with the project's most recent one, and
 `comide --resume ID` with a given one; both work with `run` too.
 
-The messages, the cost so far and the command that checks the work come back. The
-system prompt is written afresh, so instruction files and skills changed since are read
-as they are now. Permission to run commands is not kept, and is asked for again.
+The messages, the model and thinking level, the cost so far and the command that checks
+the work come back. The system prompt is written afresh, so instruction files and skills
+changed since are read as they are now. Permission to run commands is not kept, and is
+asked for again. `--model` or `--effort` overrides what the conversation brings back.
 
 "Most recent" is the one most recently started. A kept conversation is the whole of it:
 every tool's output, and the system prompt with your own instruction files and notes in

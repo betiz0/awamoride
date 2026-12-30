@@ -40,7 +40,32 @@ fn tool(name: String, desc: String, props: List[(String, Value)], required: List
       ("required", value.array(list.map(required, (r) => value.string(r))))])),
   ]))])
 
-fn definitions() -> List[Value] = [
+fn definitions() -> List[Value] = definitions_without([])
+
+// The tool schemas, with the named ones left out (Decision 10: solve is not shown when
+// golemide cannot call the conversation's model).
+fn definitions_without(without: List[String]) -> List[Value] =
+  let all = if list.contains(without, "solve") then list.map(definitions_all(), (t) => {
+    let f = value.get(t, "function") ?? value.object([])
+    if value.get_string(f, "name") ?? "" == "write" then {
+      let desc = string.replace(value.get_string(f, "description") ?? "", " To implement or fix code that a command can check, use solve instead.", "")
+      value.object([("type", value.get(t, "type") ?? value.null()), ("function", value.object([("name", value.string("write")), ("description", value.string(desc)),
+        ("parameters", value.get(f, "parameters") ?? value.null())]))])
+    } else t
+  }) else definitions_all()
+  list.filter(all, (t) =>
+    not list.contains(without, value.get_string(value.get(t, "function") ?? value.object([]), "name") ?? ""))
+
+test "solve is left out of the schemas, and write stops pointing at it" {
+  let all = definitions()
+  assert(list.any(all, (t) => value.get_string(value.get(t, "function") ?? value.object([]), "name") ?? "" == "solve"))
+  let plain = definitions_without(["solve"])
+  assert(not list.any(plain, (t) => value.get_string(value.get(t, "function") ?? value.object([]), "name") ?? "" == "solve"))
+  let write = list.find(plain, (t) => value.get_string(value.get(t, "function") ?? value.object([]), "name") ?? "" == "write") ?? value.null()
+  assert(not string.contains(value.get_string(value.get(write, "function") ?? value.object([]), "description") ?? "", "solve"))
+}
+
+fn definitions_all() -> List[Value] = [
   tool("read", "Read a file with line numbers. Narrow it with symbol (one function or type by name), lines (\"A-B\"), or grep (a regex) with around lines of context. Read a file before editing it.",
     [prop("path", "string", "file path, relative to the project root"), prop("symbol", "string", "function, method or type name"),
      prop("lines", "string", "line range, e.g. \"40-90\""), prop("grep", "string", "regex; matching lines with context"),
@@ -123,7 +148,7 @@ effect fn shell(s: toolkit.Setup, a: Value) -> toolkit.ToolResult = {
     else toolkit.run_in(s, "shell", "bash", list.drop(bash, 1), toolkit.int_arg(a, "timeout_s", SHELL_TIMEOUT_S))!
   let status = if code == -1 then "did not finish: " else "exit " + int.to_string(code) + "\n"
   let brief = if code == -1 then "did not finish: " + toolkit.first_line_of(out, 80) else "exit " + int.to_string(code) + " · " + toolkit.count_lines(out)
-  let hint = if code != 0 and code != -1 and solving.checks_work(command) then solving.solve_hint(command) else ""
+  let hint = if code != 0 and code != -1 and solving.checks_work(command) then solving.solve_hint(command, s.solve_reason == "") else ""
   if code == 0 then toolkit.said(toolkit.capped(s, status + out)!, brief) else toolkit.failed(toolkit.capped(s, status + out)! + hint, brief)
 }
 
@@ -213,7 +238,9 @@ effect fn changed(s: toolkit.Setup, name: String, a: Value) -> toolkit.ToolResul
   else if name == "write" then { checkpoints.before_write(s.keep_dir, s.root, toolkit.str_arg(a, "path"))!; solving.write(s, a)! }
   else if name == "shell" then { checkpoints.before_command(s.keep_dir, s.root, toolkit.str_arg(a, "command"))!; shell(s, a)! }
   else if name == "cell" then { checkpoints.before_command(s.keep_dir, s.root, toolkit.str_arg(a, "code"))!; cell.run(s, a)! }
-  else if name == "solve" then solving.solve(s, a)!
+  else if name == "solve" then if s.solve_reason != "" then toolkit.failed(
+      s.solve_reason + " Edit the files directly with edit and write.", "solve cannot be used here")
+    else solving.solve(s, a)!
   else if name == "reference" then reference.look(a)!
   else if name == "web_search" then web.web_search(s, a)!
   else if name == "web_fetch" then web.web_fetch(s, a)!
