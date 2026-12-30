@@ -806,6 +806,27 @@ has "a line handed over is taken back with ↑ and another told in its place" "^
 has "Esc twice on an empty box is /rewind, chosen from its menus" "^rewound True$" "$tmp/pt6.out"
 has "and the request gone back over is in the input box again" "^again True$" "$tmp/pt6.out"
 
+# Going back over /init puts its text in the input box, with the slash list still closed.
+rm -rf "$tmp/fake-init" "$tmp/pt-init"; mkdir -p "$tmp/fake-init" "$tmp/pt-init"
+python3 - "$tmp/fake-init" <<'EOF'
+import json, sys
+reply = {"content": json.dumps({"analysis": "Done.", "plan": "", "commands": [], "task_complete": True})}
+for i in range(1, 4):
+    json.dump(reply, open(f"{sys.argv[1]}/reply-{i}.json", "w"))
+EOF
+( cd "$tmp/pt-init" && HOME="$tmp/home" LOCAL_BASE_URL=http://127.0.0.1:9/v1 LOCAL_API_KEY=none COMIDE_SEARXNG_URL=http://127.0.0.1:9 COMIDE_FAKE="$tmp/fake-init" \
+    python3 "$here/ci/pty-drive.py" 16 '/init@2,\r@2.2,/rewind 1 conversation@5,\r@5.2,\x03@8,\x03@8.5,\x03@9' -- "$here/comide" --yes --model local:stand-in > "$tmp/pt-init.raw" 2>&1 )
+python3 - "$tmp/pt-init.raw" > "$tmp/pt-init.out" <<'EOF'
+import re, sys
+raw = re.sub(r"\x1b\[[0-9;]*m", "", open(sys.argv[1], errors="replace").read())
+screen = re.sub(r"\x1b\[[0-9;?<>]*[A-Za-z]", " ", raw).replace("\r", "\n")
+tail = screen.rsplit("the conversation is back to before: /init", 1)[-1]
+print("draft", "│ ❯ /init" in tail)
+print("hidden", not any(line.startswith(("  /", "❯ /")) for line in tail.splitlines()))
+EOF
+has "rewinding /init puts it back in the input box" "^draft True$" "$tmp/pt-init.out"
+has "and its slash suggestions stay closed" "^hidden True$" "$tmp/pt-init.out"
+
 # Tab puts what is typed by for after the request: when the request has ended, each line
 # put by is the next request, in turn.
 rm -rf "$tmp/fake7" "$tmp/pt7"; mkdir -p "$tmp/fake7" "$tmp/pt7"

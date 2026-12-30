@@ -483,8 +483,11 @@ a project's servers are not used until the project is trusted.
 ## Keys
 
 Enter sends · Shift+Enter or Alt+Enter (Option on a Mac) adds a line, as does `\` then
-Enter · ↑↓ history · Tab completes `/commands` ·
-Esc interrupts a turn · Ctrl+D leaves. `/help` lists the rest.
+Enter · ↑↓ history · Ctrl+D leaves. `/help` lists the rest.
+
+While slash suggestions are shown in the input box, ↑↓ chooses a command, Tab completes
+the selected command, and Esc closes the list without changing the text. With no list
+shown, Tab completes the first matching `/command`. `@` then Tab completes a file's name.
 
 You need not stop comide to tell it something. While it works, type: the line shows
 beside the progress, and Enter hands it over. The model reads it with the results of

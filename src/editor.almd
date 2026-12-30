@@ -8,10 +8,11 @@
 //
 //   ← → Home End, Ctrl+A/E           move; Alt+← → (or Alt+B/F) by word
 //   Backspace Delete, Ctrl+U/K/W     delete; to line start, to line end, a word back
-//   ↑ ↓                              between lines of the text, then through history
+//   ↑ ↓                              choose a shown slash command; otherwise through text and history
 //   Shift+Enter, Alt+Enter, or \ then Enter   a new line in the text
 //   Enter                            send
-//   Tab                              complete a slash command, or a file's name after @
+//   Tab                              with a list, complete selected; otherwise first match or @ file
+//   Esc                              close shown slash commands without changing the text
 //   Ctrl+L                           clear the screen
 //   Ctrl+C                           clear the text; on an empty box, twice to leave
 //   Ctrl+D                           on an empty box, leave
@@ -31,16 +32,19 @@ fn matching(commands: List[Command], typed: String) -> List[Command] =
   if not string.starts_with(typed, "/") or string.contains(typed, " ") or string.contains(typed, "\n") then []
   else list.filter(commands, (c) => string.starts_with(c.name, typed))
 
-type Frame = { lines: List[String], line: Int, col: Int }
+type Frame = { lines: List[String], line: Int, col: Int, listed: Bool = false }
+
+fn window_start(at: Int, room: Int, total: Int) -> Int =
+  int.min(int.max(at - (room - 1) / 2, 0), int.max(0, total - room))
 
 // The box, the status line and any command hints; `line` and `col` are where the
 // cursor goes, counted from the frame's first line.
-fn frame(u: ui.Ui, height: Int, e: Ed, placeholder: String, status: String, commands: List[Command]) -> Frame = {
+fn frame(u: ui.Ui, height: Int, e: Ed, placeholder: String, status: String, commands: List[Command], pick: Int) -> Frame = {
   let border = height >= 3 and u.width >= 8
   let w = if border then u.width - 6 else u.width
   let lay = textbox.layout(e, w)
   let room = if border then height - 2 else height
-  let start = int.min(int.max(lay.row - (room - 1) / 2, 0), int.max(0, list.len(lay.rows) - room))
+  let start = window_start(lay.row, room, list.len(lay.rows))
   var lines: List[String] = []
   if border then list.push(lines, ui.dim(u, "╭" + string.repeat("─", u.width - 2) + "╮"))
   var i = start
@@ -57,15 +61,19 @@ fn frame(u: ui.Ui, height: Int, e: Ed, placeholder: String, status: String, comm
   if border and list.len(lines) < height then {
     list.push(lines, "  " + ui.dim(u, ui.fit(textbox.single_line(status), u.width - 3)))
     let count = int.min(8, height - list.len(lines))
-    for c in list.take(matching(commands, textbox.text(e)), count) {
+    let matches = matching(commands, textbox.text(e))
+    let hint_start = window_start(pick, count, list.len(matches))
+    var i = hint_start
+    for c in list.take(list.drop(matches, hint_start), count) {
       let name = ui.fit(textbox.single_line(c.name), u.width - 2)
       let pad = int.max(0, 14 - ui.columns(name))
       let left = u.width - 2 - ui.columns(name) - pad
       let about = if left > 0 then string.repeat(" ", pad) + ui.dim(u, ui.fit(textbox.single_line(c.about), left)) else ""
-      list.push(lines, "  " + ui.cyan(u, name) + about)
+      list.push(lines, (if i == pick then "❯ " else "  ") + ui.cyan(u, name) + about)
+      i = i + 1
     }
   }
-  Frame { lines: lines, line: lay.row - start + (if border then 1 else 0), col: lay.col + (if border then 4 else 0) }
+  Frame { lines: lines, line: lay.row - start + (if border then 1 else 0), col: lay.col + (if border then 4 else 0), listed: border and list.len(lines) > 4 }
 }
 
 // ---- drawing ---------------------------------------------------------------------------
@@ -119,41 +127,62 @@ effect fn remember(path: String, s: String) -> Unit = {
 // "send" with the text, "leave" for Ctrl+D or a second Ctrl+C on an empty box.
 type Prompted = { kind: String, text: String }
 
-type Box = { ed: Ed, history_at: Int, draft: String, armed: Bool }
+type Box = { ed: Ed, history_at: Int, draft: String, armed: Bool, pick: Int = 0, shut: Bool = false }
 
 // `initial` is what the box holds when it opens, "" for nothing.
 // `root` is the project, for Tab after `@` to complete a file's name; "" for none.
 effect fn prompt(u: ui.Ui, history: List[String], placeholder: String, status: String, commands: List[Command], initial: String, root: String) -> Prompted = {
-  var b = Box { ed: if initial == "" then textbox.empty() else textbox.of(initial), history_at: list.len(history), draft: "", armed: false }
+  var b = Box { ed: if initial == "" then textbox.empty() else textbox.of(initial), history_at: list.len(history), draft: "", armed: false, shut: initial != "" }
   var result: Prompted? = none
   // Only while the box is read: a program run in a turn must not be left with keys told
   // in a way it does not know.
   term.keys_on()!
-  var position = redrawn(u, (0, 0, 0), b, term.none_key(), placeholder, status, commands)!
+  let first_draw = redrawn(u, (0, 0, 0), b, term.none_key(), placeholder, status, commands)!
+  var position = first_draw.0
+  var listed = first_draw.1
   while option.is_none(result) {
     let k = term.read_key()!
     if k.kind == "ctrl" and k.text == "v" then {
       // Ctrl+V: an image on the clipboard becomes a file, named in the text with @.
       let file = pasted_image()!
-      if file != "" then { b = with_ed(b, textbox.insert(b.ed, "@" + file + " ")) }
-      position = redrawn(u, position, b, k, placeholder,
+      if file != "" then { b = with_ed(b, textbox.insert(b.ed, "@" + file + " "), commands) }
+      let drawn = redrawn(u, position, b, k, placeholder,
         if file == "" then "there is no image on the clipboard (text is pasted with the terminal's own paste)" else "pasted as " + file, commands)!
+      position = drawn.0
+      listed = drawn.1
     }
     let named = if k.kind == "tab" and root != "" then mention(textbox.text(b.ed), b.ed.cursor == list.len(b.ed.chars)) else none
     if option.is_some(named) then {
       let (ed, said) = file_completed(root, b.ed, named ?? "")!
-      b = with_ed(b, ed)
-      position = redrawn(u, position, b, k, placeholder, if said == "" then status else said, commands)!
+      b = with_ed(b, ed, commands)
+      let drawn = redrawn(u, position, b, k, placeholder, if said == "" then status else said, commands)!
+      position = drawn.0
+      listed = drawn.1
     } else if k.kind != "none" and not (k.kind == "ctrl" and k.text == "v") then {
-      let (next, done) = on_key(b, k, history, commands)
-      match done {
-        some(p) => {
-          let (rows, cols) = term.input_size()!
-          io.print(wipe(position, rows, cols))
-          if p.kind == "send" then println(echo(u, p.text))
-          result = some(p)
+      match if listed then on_list_key(b, k, commands) else none {
+        some(next) => {
+          b = next
+          let drawn = redrawn(u, position, b, k, placeholder, status, commands)!
+          position = drawn.0
+          listed = drawn.1
         },
-        none => { b = next; position = redrawn(u, position, b, k, placeholder, status, commands)! },
+        none => {
+          let (next, done) = on_key(b, k, history, commands)
+          match done {
+            some(p) => {
+              let (rows, cols) = term.input_size()!
+              io.print(wipe(position, rows, cols))
+              if p.kind == "send" then println(echo(u, p.text))
+              result = some(p)
+            },
+            none => {
+              b = next
+              let drawn = redrawn(u, position, b, k, placeholder, status, commands)!
+              position = drawn.0
+              listed = drawn.1
+            },
+          }
+        },
       }
     }
   }
@@ -239,18 +268,24 @@ fn wipe(position: Position, rows: Int, cols: Int) -> String = {
 // The box drawn again after a key that did not end the prompt. Ctrl+L clears the screen
 // first; an armed Ctrl+C says so in the status line.
 // The last draw owns (width, cursor offset, line count), independently of edits.
-effect fn redrawn(u: ui.Ui, position: Position, b: Box, k: term.Key, placeholder: String, status: String, commands: List[Command]) -> Position = {
+effect fn redrawn(u: ui.Ui, position: Position, b: Box, k: term.Key, placeholder: String, status: String, commands: List[Command]) -> (Position, Bool) = {
   let clear = k.kind == "ctrl" and k.text == "l"
   if clear then io.print("\u{1b}[2J\u{1b}[H")
   let shown_status = if b.armed then "press Ctrl+C again to leave" else status
   let (height, width) = term.input_size()!
-  let f = frame(ui.Ui { color: u.color, width: int.min(160, width) }, height, b.ed, placeholder, shown_status, commands)
+  let f = frame(ui.Ui { color: u.color, width: int.min(160, width) }, height, b.ed, placeholder, shown_status, if b.shut then [] else commands, b.pick)
   let prefix = if clear then "" else wipe(position, height, width)
   io.print("\u{1b}[?7l" + paint(prefix, f) + "\u{1b}[?7h")
-  (width, f.line, list.len(f.lines))
+  ((width, f.line, list.len(f.lines)), f.listed)
 }
 
-fn with_ed(b: Box, e: textbox.Ed) -> Box = Box { ed: e, history_at: b.history_at, draft: b.draft, armed: false }
+fn with_ed(b: Box, e: textbox.Ed, commands: List[Command]) -> Box = {
+  let before = textbox.text(b.ed)
+  let after = textbox.text(e)
+  Box { ed: e, history_at: b.history_at, draft: b.draft, armed: false,
+    pick: if matching(commands, before) == matching(commands, after) then b.pick else 0,
+    shut: if before == after then b.shut else false }
+}
 
 // The keys that only edit the text, by the kind term.almd gives them, and the Ctrl
 // letters that do the same.
@@ -274,61 +309,77 @@ fn edited(k: term.Key, e: textbox.Ed) -> textbox.Ed? =
 // editing surface is tested key by key.
 fn on_key(b: Box, k: term.Key, history: List[String], commands: List[Command]) -> (Box, Prompted?) =
   match edited(k, b.ed) {
-    some(e) => (with_ed(b, e), none),
-    none => if k.kind == "enter" then on_enter(b)
+    some(e) => (with_ed(b, e, commands), none),
+    none => if k.kind == "enter" then on_enter(b, commands)
       // Esc on an empty box gives up on it: a question can be skipped, the main prompt
       // simply comes back.
       else if k.kind == "esc" then (b, if list.is_empty(b.ed.chars) then some(Prompted { kind: "skip", text: "" }) else none)
       else if k.kind == "tab" then (completed(b, commands), none)
-      else if k.kind == "up" then (earlier(b, history), none)
-      else if k.kind == "down" then (later(b, history), none)
-      else if k.kind == "ctrl" then on_ctrl(b, k.text)
+      else if k.kind == "up" then (earlier(b, history, commands), none)
+      else if k.kind == "down" then (later(b, history, commands), none)
+      else if k.kind == "ctrl" then on_ctrl(b, k.text, commands)
       else (b, none),
   }
 
 // Enter sends; after a trailing backslash it starts a new line instead.
-fn on_enter(b: Box) -> (Box, Prompted?) = {
+fn on_enter(b: Box, commands: List[Command]) -> (Box, Prompted?) = {
   let e = b.ed
   let t = textbox.text(e)
-  if string.ends_with(t, "\\") and e.cursor == list.len(e.chars) then (with_ed(b, textbox.insert(textbox.backspace(e), "\n")), none)
+  if string.ends_with(t, "\\") and e.cursor == list.len(e.chars) then (with_ed(b, textbox.insert(textbox.backspace(e), "\n"), commands), none)
   else if string.trim(t) == "" then (b, none)
   else (b, some(Prompted { kind: "send", text: t }))
 }
 
 fn completed(b: Box, commands: List[Command]) -> Box = match list.first(matching(commands, textbox.text(b.ed))) {
-  some(c) => with_ed(b, textbox.of(c.name + " ")),
+  some(c) => with_ed(b, textbox.of(c.name + " "), commands),
   none => b,
 }
 
+// Keys while slash suggestions are visible: navigation, completion, or closing the list.
+// None means the caller should give the key to the regular input handler.
+fn on_list_key(b: Box, k: term.Key, commands: List[Command]) -> Box? = {
+  let matches = matching(commands, textbox.text(b.ed))
+  if list.is_empty(matches) then none
+  else if k.kind == "up" or k.kind == "down" then {
+    let (pick, _) = menu_key(k, b.pick, list.len(matches))
+    some(Box { ed: b.ed, history_at: b.history_at, draft: b.draft, armed: b.armed, pick: pick, shut: b.shut })
+  } else if k.kind == "tab" then match list.get(matches, b.pick) {
+    some(c) => some(with_ed(b, textbox.of(c.name + " "), commands)),
+    none => none,
+  }
+  else if k.kind == "esc" then some(Box { ed: b.ed, history_at: b.history_at, draft: b.draft, armed: false, pick: 0, shut: true })
+  else none
+}
+
 // ↑ past the first line of the text: the entry before in history, the unsent text kept.
-fn earlier(b: Box, history: List[String]) -> Box = match textbox.up(b.ed) {
-  some(moved) => with_ed(b, moved),
+fn earlier(b: Box, history: List[String], commands: List[Command]) -> Box = match textbox.up(b.ed) {
+  some(moved) => with_ed(b, moved, commands),
   none => if b.history_at > 0 then {
     let draft = if b.history_at == list.len(history) then textbox.text(b.ed) else b.draft
-    Box { ed: textbox.of(list.get(history, b.history_at - 1) ?? ""), history_at: b.history_at - 1, draft: draft, armed: false }
+    Box { ed: textbox.of(list.get(history, b.history_at - 1) ?? ""), history_at: b.history_at - 1, draft: draft, armed: false, pick: 0, shut: true }
   } else b,
 }
 
 // ↓ past the last line: the entry after, and past the newest the unsent text again.
-fn later(b: Box, history: List[String]) -> Box = match textbox.down(b.ed) {
-  some(moved) => with_ed(b, moved),
+fn later(b: Box, history: List[String], commands: List[Command]) -> Box = match textbox.down(b.ed) {
+  some(moved) => with_ed(b, moved, commands),
   none => if b.history_at < list.len(history) then {
     let n = b.history_at + 1
     let shown = if n == list.len(history) then b.draft else list.get(history, n) ?? ""
-    Box { ed: textbox.of(shown), history_at: n, draft: b.draft, armed: false }
+    Box { ed: textbox.of(shown), history_at: n, draft: b.draft, armed: false, pick: 0, shut: true }
   } else b,
 }
 
 // Ctrl+D leaves from an empty box and deletes otherwise; Ctrl+C clears the text, and on
 // an empty box arms, then leaves.
-fn on_ctrl(b: Box, letter: String) -> (Box, Prompted?) = {
+fn on_ctrl(b: Box, letter: String, commands: List[Command]) -> (Box, Prompted?) = {
   let e = b.ed
   let blank = list.is_empty(e.chars)
-  if letter == "d" then (if blank then (b, some(Prompted { kind: "leave", text: "" })) else (with_ed(b, textbox.delete(e)), none))
+  if letter == "d" then (if blank then (b, some(Prompted { kind: "leave", text: "" })) else (with_ed(b, textbox.delete(e), commands), none))
   else if letter != "c" then (b, none)
-  else if not blank then (with_ed(b, textbox.empty()), none)
+  else if not blank then (with_ed(b, textbox.empty(), commands), none)
   else if b.armed then (b, some(Prompted { kind: "leave", text: "" }))
-  else (Box { ed: e, history_at: b.history_at, draft: b.draft, armed: true }, none)
+  else (Box { ed: e, history_at: b.history_at, draft: b.draft, armed: true, pick: b.pick, shut: b.shut }, none)
 }
 
 // ---- choosing one of a few --------------------------------------------------------------
