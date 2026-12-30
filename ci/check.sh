@@ -1382,7 +1382,10 @@ has "errand writes its transcript" "^record 7$" "$tmp/mixe.sent"
 
 python3 - "$tmp/mleak" <<'EOF'
 import json, sys
-json.dump({"status": 401}, open(sys.argv[1] + "/reply-1.json", "w"))
+# One for the errand and one for the conversation: a call without a reply is a 500, which
+# is tried again for minutes.
+for i in (1, 2):
+    json.dump({"status": 401}, open(f"{sys.argv[1]}/reply-{i}.json", "w"))
 EOF
 serve_model "$lport" "$tmp/mleak"
 HOME="$tmp/mhome" MIX_KEY=sk-mix-777 LEAK_KEY=sk-leak-secret-999 COMIDE_LOG_DIR="$tmp/mleaklog" \
@@ -1391,6 +1394,7 @@ same "a 401 ends the errand with an error" "1" "$?"
 has "the status is shown" "status 401" "$tmp/leak.err"
 HOME="$tmp/mhome" MIX_KEY=sk-mix-777 LEAK_KEY=sk-leak-secret-999 ./comide -p "try" --yes --model Leak/m > "$tmp/leak2.out" 2> "$tmp/leak2.err"
 stop_model
+if cat "$tmp/leak2.out" "$tmp/leak2.err" | grep -q "status 401"; then good "and the conversation shows it too"; else bad "and the conversation shows it too"; fi
 if grep -q "sk-leak-secret-999" "$tmp/leak.out" "$tmp/leak.err" "$tmp/leak2.out" "$tmp/leak2.err" "$tmp/mleaklog/transcript.json" "$tmp/mhome/.comide/sessions"/*/* 2>/dev/null; then
   bad "a key quoted in a 401 is kept out of the screen and the records"
 else
@@ -1857,6 +1861,9 @@ obj = json.dumps({"analysis": "Wrote it " + secret, "plan": "p",
   "commands": [{"tool": "write", "args": {"path": "body-at.txt", "content": "@body:x", "note": secret}}],
   "task_complete": True}).replace(secret, esc)
 json.dump({"content": obj + "\n<<<BODY x\n@body:literal\nsecond line\n>>>BODY x\n"}, open(f"{c}/reply-1.json", "w"))
+# Asked whether it is sure, it says so.
+obj = json.dumps({"analysis": "Finished " + secret, "plan": "p", "commands": [], "task_complete": True}).replace(secret, esc)
+json.dump({"content": obj}, open(f"{c}/reply-2.json", "w"))
 for i, analysis in enumerate(["Working " + secret, "Finished " + secret], 1):
     obj = json.dumps({"analysis": analysis, "plan": "p", "commands": [{"command": "echo ok"}] if i == 1 else [], "task_complete": True}).replace(secret, esc)
     json.dump({"content": obj}, open(f"{e}/reply-{i}.json", "w"))
@@ -2035,12 +2042,15 @@ import json, sys
 d = sys.argv[1]
 json.dump({"content": "", "tool_calls": [{"name": "solve", "arguments": {"task": "fix", "verify": "true"}}]}, open(f"{d}/reply-1.json", "w"))
 json.dump({"content": "Edited directly."}, open(f"{d}/reply-2.json", "w"))
+# Told twice that the verify command has not passed, it answers each time.
+for i in (3, 4):
+    json.dump({"content": "Nothing is left to do."}, open(f"{d}/reply-{i}.json", "w"))
 EOF
 serve_model "$rport" "$tmp/solve_refuse"
 HOME="$tmp/solve_home" SOLVE_KEY=sk-solve-secret-321 CLOUDFLARE_ACCOUNT_ID=acc CLOUDFLARE_API_TOKEN=tok \
   ./comide -p "fix it" --yes --loop tools --model Solve/hdr > "$tmp/solve_refuse.out" 2> "$tmp/solve_refuse.err"
-stop_model
 same "a conversation on a responses model exits 0" "0" "$?"
+stop_model
 python3 - "$tmp/solve_refuse/request-1.json" "$tmp/solve_refuse/request-2.json" > "$tmp/solve_refuse.sent" <<'EOF'
 import json, sys
 a = json.load(open(sys.argv[1]))
