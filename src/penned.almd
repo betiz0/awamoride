@@ -22,6 +22,7 @@ import env
 import fs
 import io
 import json
+import self.direct
 import self.asking
 import self.charge
 import self.checkpoints
@@ -43,6 +44,7 @@ import self.ui
 import process
 import self.reference
 import self.confined
+import self.registry
 import self.waiting
 import self.watch
 
@@ -66,7 +68,7 @@ fn name_of(t: Value) -> String = value.get_string(value.get(t, "function") ?? va
 // `without`: tools that cannot work here (a search with no engine to ask), left unsaid so
 // that no step is spent finding it out.
 fn tools_section(without: List[String]) -> String =
-  list.join(list.map(list.filter(tools.definitions(), (t) => name_of(t) != "shell" and not list.contains(without, name_of(t))), tool_line), "\n")
+  list.join(list.map(list.filter(tools.definitions_without(without), (t) => name_of(t) != "shell"), tool_line), "\n")
 
 // Languages the model is unlikely to know well, each with the program whose presence says
 // it is in use on this machine. The model is told one line: that the language is here and
@@ -99,6 +101,8 @@ test "the conversation is not told that nothing after the JSON is read" {
   assert(not string.contains(p, NOT_READ))
 }
 
+let SOLVE_BULLET = "- solve is for one case only: code that is already there, and a command that already exists and tells whether the change is right (the project's test suite, its build). It hands the change to golemide, which reads the code, edits it, runs the command and retries, and it can take minutes. The command must exist as written, run all the tests, and fail when a test fails. When solve reports the command passing, the work is done: do not run it again. Do not use solve to create files, in an empty directory, or with a check you have yet to write: there it fails or runs out of time. Write the file yourself."
+
 fn system_prompt(root: String, without: List[String], someone: Bool) -> String = base(root) + (if someone then OWN_MACHINE else "") + """
 
 
@@ -120,8 +124,7 @@ print("as it is, quotes and all")
 
 How the tools and the terminal divide the work:
 - To change a file, use edit, copying old exactly from what read showed, without the line numbers; use write for a new file or a complete rewrite. Every write is syntax-checked first: if one is refused, read the reason, look again, and retry. Do not write files with cat, sed or echo in the terminal when edit or write can do it.
-- solve is for one case only: code that is already there, and a command that already exists and tells whether the change is right (the project's test suite, its build). It hands the change to golemide, which reads the code, edits it, runs the command and retries, and it can take minutes. The command must exist as written, run all the tests, and fail when a test fails. When solve reports the command passing, the work is done: do not run it again. Do not use solve to create files, in an empty directory, or with a check you have yet to write: there it fails or runs out of time. Write the file yourself.
-- To look at code, read, outline, search, tree and map are narrower than cat and grep and never need the user's leave. In a project you have not seen, start with map or tree.
+""" + (if list.contains(without, "solve") then "" else SOLVE_BULLET + "\n") + """- To look at code, read, outline, search, tree and map are narrower than cat and grep and never need the user's leave. In a project you have not seen, start with map or tree.
 - Run tests, builds and everything else in the terminal.
 
 The tools:
@@ -157,31 +160,58 @@ fn with_told(messages: List[Value], said_: String) -> List[Value] =
     none => messages,
   }
 
-// One model call, watched: a spinner, and Esc to stop it. The reply is JSON and is not
-// shown as it arrives. `none` is the person stopping it.
-effect fn heard(opts: options.Options, scratch: String, n: Int, messages: List[Value], tries: Int) -> Result[exchange.Reply?, String] = {
+// The display answer of a written-loop control object is `said.partial_answer`, which
+// shares the confirmed body and decoding rules (C-4).
+// One model call, watched: a spinner while it thinks, the answer as it is written for
+// a Responses model, and Esc to stop it. `none` is the person stopping it. The second
+// part of a successful result is the answer prefix already shown for this call, so the
+// final display does not repeat it (C-4).
+type Heard = { reply: exchange.Reply?, shown: String, effort: String, step: Int, responses: Bool, secrets: List[String] = [] }
+
+effect fn heard(opts: options.Options, scratch: String, read: registry.Read, n: Int, messages: List[Value], tries: Int) -> Result[Heard, String] = {
   let fake = string.trim(env.get("COMIDE_FAKE") ?? "")
-  if fake != "" then ok(some(talk.ask(n, opts.model, messages, [], MAX_TOKENS)!))
+  if fake != "" then ok(Heard { reply: some(talk.ask(n, opts.model, messages, [], MAX_TOKENS, opts.effort)!), shown: "", effort: opts.effort, step: n, responses: false, secrets: [] })
   else {
-    let once: Result[exchange.Reply?, String] = match model.start(opts.model, messages, [], MAX_TOKENS, opts.effort, scratch) {
+    let once: Result[Heard, String] = match model.start_from(read, model.limits()!, opts.model, messages, [], MAX_TOKENS, opts.effort, scratch, n) {
       err(e) => err(e),
       ok(c) => {
+        // The actual call decides whether it streams partial answer text (C-4, C-19).
+        let responses = model.is_responses(c)
+        let heard_secrets = model.secrets_of(c)
         let t0 = datetime.now_ms()
         let most = model.wait_max_s()!
         var frame = 0
         var interrupted = false
+        var shown = ""
+        let draw = () => {
+          // Mask the decoded displayed answer with the same boundary as the settled
+          // record: full credentials are replaced, split ones held back (C-1, C-4).
+          let answer = direct.safe_partial(said.partial_answer(model.text_so_far(c)!), heard_secrets, false)
+          if string.len(answer) > string.len(shown) and string.starts_with(answer, shown) then {
+            io.print(string.drop(answer, string.len(shown)))
+            shown = answer
+          }
+        }
         while not model.is_done(c)! and datetime.now_ms() - t0 <= most * 1000 and not interrupted {
+          if opts.live and responses then { let _ = draw() }
           interrupted = waiting.pause(opts)!
-          if opts.live and opts.ui.color then io.print(ui.waiting(opts.ui, frame / 3, (datetime.now_ms() - t0) / 1000, "Working", if opts.tui then waiting.hint(opts, "esc to interrupt")! else ""))
+          if opts.live and opts.ui.color and not responses then io.print(ui.waiting(opts.ui, frame / 3, (datetime.now_ms() - t0) / 1000, "Working", if opts.tui then waiting.hint(opts, "esc to interrupt")! else ""))
           frame = frame + 1
         }
-        if opts.live and opts.ui.color then io.print(ui.clear_line(opts.ui))
-        if interrupted then { model.abandon(c)!; ok(none) }
+        if opts.live and opts.ui.color and not responses then io.print(ui.clear_line(opts.ui))
+        // Draw the last chunk too, so a reply that arrived whole is still shown while it
+        // is read, before `settle` and the control JSON (C-4).
+        if opts.live and responses then {
+          let _ = draw()
+          if shown != "" then io.print("\n")
+        }
+        if interrupted then { model.abandon(c)!; ok(Heard { reply: none, shown: "", effort: "", step: n, responses: responses }) }
         else if not model.is_done(c)! then { model.abandon(c)!; err("request timeout: no complete answer within " + int.to_string(most) + "s") }
-        else match model.settle(c) {
+        else match model.settle_written(c, exchange.used_ids(messages)) {
           err(e) => err(e),
-          ok(r) => ok(some(exchange.Reply { content: r.content, reasoning: r.reasoning, calls: [], finish: r.finish,
-            usd: r.cost_usd, input: r.input_tokens, cached: r.cached_tokens, output: r.output_tokens })),
+          ok(r) => ok(Heard { reply: some(exchange.Reply { content: r.content, reasoning: r.reasoning, calls: [], finish: r.finish,
+            usd: r.cost_usd, input: r.input_tokens, cached: r.cached_tokens, output: r.output_tokens }),
+            shown: string.trim(shown), effort: r.effort, step: n, responses: responses, secrets: heard_secrets }),
         }
       },
     }
@@ -191,7 +221,7 @@ effect fn heard(opts: options.Options, scratch: String, n: Int, messages: List[V
         let wait = convo.retry_wait_ms(tries) + datetime.now_ms() % 1000
         options.show(opts, ui.note_line(opts.ui, string.take(e, 120) + "; trying again in " + int.to_string(wait / 1000) + "s"))!
         env.sleep_ms(wait)
-        heard(opts, scratch, n, messages, tries + 1)
+        heard(opts, scratch, read, n, messages, tries + 1)
       } else err(e),
     }
   }
@@ -406,10 +436,12 @@ effect fn run_orders(opts: options.Options, setup: toolkit.Setup, sh0: shell.She
 
 // An empty answer is "(done)" only where something was run. Where nothing was, there is
 // nothing to show as an answer, and the line at the end of the request says so (nothing_run).
-effect fn answer(opts: options.Options, text: String, acted: Bool) -> Unit = {
-  let said_text = if string.trim(text) == "" then (if acted then "(done)" else "") else string.trim(text)
+effect fn answer(opts: options.Options, text: String, acted: Bool, shown: String) -> Unit = {
+  let whole = string.trim(text)
+  let rest = if shown != "" and string.starts_with(whole, shown) then string.drop(whole, string.len(shown)) else whole
+  let said_text = if string.trim(rest) == "" then (if acted and shown == "" then "(done)" else "") else string.trim(rest)
   if said_text == "" then ()
-  else if opts.live then println("\n" + convo.answer_lines(opts.ui, said_text, true)) else println(said_text)
+  else if opts.live then println("\n" + convo.answer_lines(opts.ui, said_text, shown == "")) else println(said_text)
 }
 
 // Said to a model whose reply could not be read, and which then says it has finished
@@ -443,6 +475,10 @@ effect fn turn(opts: options.Options, setup0: toolkit.Setup, s: options.Session,
     var tcached = 0
     var tout = 0
     var last_in = s.last_in
+    var effort = s.effort
+    var effort_model = s.effort_model
+    // Which API actually streams is taken from the call itself, not a separate read (C-4).
+    var responses = false
     var unread = charge.none_unread()
     var asked = false
     // Whether a reply of this request could not be read, and whether it ends with no answer.
@@ -455,6 +491,8 @@ effect fn turn(opts: options.Options, setup0: toolkit.Setup, s: options.Session,
     // the code it had just shown; twice a person asked to see code and got that instead.
     // When nothing was run in between, the first is the answer.
     var first_said = ""
+    // The answer prefix already shown for `first_said`, tied to the same reply (C-4).
+    var first_shown = ""
     var acted = false
     var done = false
     var work = watch.fresh(s.check)
@@ -467,40 +505,64 @@ effect fn turn(opts: options.Options, setup0: toolkit.Setup, s: options.Session,
     var aim_rounds = 0
     var aim_asked = false
     var aim_met = false
-    let too_long = handover.limit()!
     while not done {
-      // The conversation has outgrown the model: a note takes its place (handover.almd).
-      if last_in > too_long and list.len(messages) > 4 then {
-        match handover.written(opts.model, opts.effort, setup.scratch, messages, user, aim) {
-          err(e) => {
-            options.show(opts, "\n" + ui.note_line(u, "the conversation is long, and a note could not be written in its place: " + string.take(e, 200)))!
-            last_in = 0
-          },
-          ok(n) => {
-            options.show(opts, "\n" + ui.note_line(u, "the conversation was long; a note now stands in its place (" + int.to_string(n.before / 1000) + "k → "
-              + int.to_string(n.after / 1000) + "k characters, " + convo.usd(n.cost_usd) + "); what it replaced is in " + n.kept_at))!
-            messages = n.messages
-            cost = cost + n.cost_usd
-            last_in = 0
-            aim_asked = false
-          },
-        }
-      }
       // What the person said while the last step was worked goes in with its results.
       messages = with_told(messages, waiting.told(opts)!)
       if opts.max_steps > 0 and steps >= opts.max_steps then {
         options.show(opts, "\n" + ui.note_line(u, "stopped after " + int.to_string(steps) + " steps without a final answer; say how to continue"))!
         done = true
-      } else match heard(opts, setup.scratch, s.steps + steps + 1, messages, 0) {
+      } else {
+        // Hand-over is decided once, on the very input about to be sent (C-5, C-18).
+        // One read decides the threshold, the estimate and the send (C-5).
+        let read = registry.read()!
+        let defined = registry.find(read.definitions, opts.model)
+        let too_long = handover.limit_for(defined)!
+        let windowed = match defined {
+          some(d) => option.is_some(d.context_window),
+          none => false,
+        }
+        let history = handover.has_history(messages)
+        if turn.needs_note(messages, [], too_long, last_in, defined, windowed, history) then {
+          match handover.written(read, opts.model, opts.effort, setup.scratch, messages, user, aim) {
+            err(e) => {
+              options.show(opts, "\n" + ui.note_line(u, "the conversation is long, and a note could not be written in its place: " + string.take(e, 200)))!
+              last_in = 0
+            },
+            ok(n) => {
+              options.show(opts, "\n" + ui.note_line(u, "the conversation was long; a note now stands in its place (" + int.to_string(n.before / 1000) + "k → "
+                + int.to_string(n.after / 1000) + "k characters, " + convo.usd(n.cost_usd) + "); what it replaced is in " + n.kept_at))!
+              messages = n.messages
+              cost = cost + n.cost_usd
+              last_in = 0
+              aim_asked = false
+            },
+          }
+        }
+        match heard(opts, setup.scratch, read, s.steps + steps + 1, messages, 0) {
         err(e) => {
           options.show(opts, "\n" + ui.result_line(u, "the model could not be reached: " + string.take(e, 300), true))!
           done = true
         },
-        ok(none) => {
+        ok(h) if h.reply == none => {
           options.show(opts, ui.result_line(u, "Interrupted · what should comide do instead?", true))!
           done = true
         },
-        ok(some(r)) => {
+        ok(h) => {
+          let r0 = h.reply ?? exchange.Reply { content: "", reasoning: "", calls: [], finish: "", usd: 0.0, input: 0, cached: 0, output: 0 }
+          // The answer prefix already drawn on the screen, masked at the same boundary
+          // as the settled text; it is used only to avoid printing that prefix again.
+          let shown = h.shown
+          let secrets = h.secrets
+          let mask = (s: String) => direct.masked(s, secrets)
+          // One parse of the original response resolves `@body:` references, checks
+          // completeness and masks every published value. The record body comes from the
+          // same pass and is never parsed back as a control object (C-1, C-4).
+          let written = said.written_reply(r0.content, mask, r0.finish != "length", true)
+          let r = exchange.Reply { content: written.record,
+            reasoning: r0.reasoning, calls: r0.calls, finish: r0.finish,
+            usd: r0.usd, input: r0.input, cached: r0.cached, output: r0.output }
+          responses = h.responses
+          let sent_effort = h.effort
           steps = steps + 1
           cost = cost + r.usd
           tin = tin + r.input
@@ -509,7 +571,7 @@ effect fn turn(opts: options.Options, setup0: toolkit.Setup, s: options.Session,
           last_in = r.input
           list.push(messages, exchange.assistant_message(r, []))
           turn.record_cost(s.cost + cost)!
-          match said.read_reply(r.content, true, r.finish != "length") {
+          match written.said {
             err(reason) => {
               let (now, what) = charge.after_unread(unread, r.content, reason, r.finish == "length")
               unread = now
@@ -528,17 +590,24 @@ effect fn turn(opts: options.Options, setup0: toolkit.Setup, s: options.Session,
             },
             ok(w) => {
               unread = charge.none_unread()
+              // Only a readable reply establishes the conversation: keep the last model
+              // and effective level pair on unread, interrupted or failed calls (C-13).
+              effort = sent_effort
+              effort_model = opts.model
               let had_orders = not list.is_empty(w.orders)
               // The analysis of a step that goes on is shown as a note; the last one is the answer.
-              if string.trim(w.analysis) != "" and (had_orders or not w.complete) then options.show(opts, "\n" + ui.note_line(u, charge.first_line(w.analysis, 300)))!
+              if string.trim(w.analysis) != "" and (had_orders or not w.complete) and (not responses or shown == "") then
+                options.show(opts, "\n" + ui.note_line(u, charge.first_line(w.analysis, 300)))!
               // Asked whether it is sure, the model went on to run something. What it had
               // said as its answer has not been shown yet, and will not be the last word:
               // it is shown now, whole. (A review's findings were lost this way, behind
               // the "two things found" said after tidying up.)
-              if asked and had_orders and string.trim(first_said) != "" then {
+              let was_asked = asked
+              if was_asked and had_orders and string.trim(first_said) != "" then {
                 // What it claimed of a lost reply is not an answer: the work starts here.
-                if not asked_lost then answer(opts, first_said, true)! else ()
+                if not asked_lost then answer(opts, first_said, true, first_shown)! else ()
                 first_said = ""
+                first_shown = ""
               }
               let ran = run_orders(opts, setup, sh, allow, work, w.orders)!
               sh = ran.sh
@@ -563,8 +632,9 @@ effect fn turn(opts: options.Options, setup0: toolkit.Setup, s: options.Session,
                   if not had_orders and not w.complete then {
                     // Words with nothing to run and not said to be the end: taken as the answer,
                     // so a model that forgets the flag does not go round until the step limit.
-                    let last_word = if asked and string.trim(w.analysis) == "" then first_said else w.analysis
-                    answer(opts, last_word, acted)!
+                    let reused_first = was_asked and string.trim(w.analysis) == "" and first_said != ""
+                    let last_word = if reused_first then first_said else w.analysis
+                    answer(opts, last_word, acted, if reused_first then first_shown else shown)!
                     blank = string.trim(last_word) == ""
                     done = true
                   } else if watch.repeating(sigs) then {
@@ -581,12 +651,14 @@ effect fn turn(opts: options.Options, setup0: toolkit.Setup, s: options.Session,
                   } else list.push(messages, exchange.message("user", ran.seen))
                   asked = false
                   first_said = ""
+                  first_shown = ""
                 },
                 AskSure => {
                   list.push(messages, exchange.message("user", if lost then NOTHING_RUN_NOTE else ran.seen + "\n\n" + charge.SURE_NOTE))
                   asked = true
                   asked_lost = lost
                   first_said = w.analysis
+                  first_shown = shown
                 },
                 Done => {
                   // Said to be the end. What may still say it is not: the check after a
@@ -599,12 +671,12 @@ effect fn turn(opts: options.Options, setup0: toolkit.Setup, s: options.Session,
                       allow = allow_now
                       check_rounds = check_rounds + 1
                       if did_run then { work = watch.checked(work, command, bad) }
-                      if did_run and bad then { go_on = watch.check_failed_note(command, out) }
+                      if did_run and bad then { go_on = watch.check_failed_note(command, out, setup.solve_reason == "") }
                     },
                     Remind(command) => {
                       options.show(opts, "\n" + ui.note_line(u, "the last run of " + command + " failed; comide asks the model to go on"))!
                       check_rounds = check_rounds + 1
-                      go_on = watch.still_failing_note(command)
+                      go_on = watch.still_failing_note(command, setup.solve_reason == "")
                     },
                   }
                   if go_on == "" and aim != "" then {
@@ -632,13 +704,16 @@ effect fn turn(opts: options.Options, setup0: toolkit.Setup, s: options.Session,
                     }
                   }
                   if go_on == "" then {
-                    let last_word = if asked and not had_orders and string.trim(first_said) != "" and (not asked_lost or string.trim(w.analysis) == "") then first_said else w.analysis
-                    answer(opts, last_word, acted)!
+                    let reused_first = was_asked and not had_orders and string.trim(first_said) != "" and (not asked_lost or string.trim(w.analysis) == "")
+                    let last_word = if reused_first then first_said else w.analysis
+                    answer(opts, last_word, acted, if reused_first then first_shown else shown)!
                     blank = string.trim(last_word) == ""
                     done = true
                   } else {
                     first_said = ""
-                    if opts.live and string.trim(w.analysis) != "" then println("\n" + convo.answer_lines(u, string.trim(w.analysis), true))
+                    first_shown = ""
+                    if opts.live and string.trim(w.analysis) != "" and (not responses or shown == "") then
+                      println("\n" + convo.answer_lines(u, string.trim(w.analysis), true))
                     list.push(messages, exchange.message("user", (if had_orders then ran.seen + "\n\n" else "") + go_on))
                     asked = false
                     acted = true
@@ -648,6 +723,7 @@ effect fn turn(opts: options.Options, setup0: toolkit.Setup, s: options.Session,
             },
           }
         },
+        }
       }
     }
     shell.keep(sh)!
@@ -656,7 +732,7 @@ effect fn turn(opts: options.Options, setup0: toolkit.Setup, s: options.Session,
     if nothing != "" then options.show(opts, "\n" + (if blank then ui.result_line(u, nothing, true) else "  " + ui.yellow(u, nothing)))! else ()
     if steps > 0 then options.show(opts, "\n" + ui.footer(u, steps, tin, tcached, tout, convo.usd(cost), convo.usd(s.cost + cost)))!
     { ...s, messages: messages, cost: s.cost + cost, allow_shell: allow, steps: s.steps + steps, check: work.check,
-      goal: if aim_met then "" else s.goal, last_in: last_in }
+      goal: if aim_met then "" else s.goal, last_in: last_in, effort: effort, effort_model: effort_model }
   }
 }
 
@@ -693,6 +769,8 @@ test "the model is told of every tool but the terminal, with its arguments, and 
   assert(string.contains(list.get(shown.orders, 0)?.args ?? "", "as it is, quotes and all"))
   assert(string.contains(p, "- edit: "))
   assert(string.contains(p, "- solve: "))
+  assert(not string.contains(system_prompt("/p", ["solve"], false), "- solve: "))
+  assert(not string.contains(system_prompt("/p", ["solve"], false), "solve is for one case only"))
   assert(string.contains(p, "- mcp_call: "))
   assert(string.contains(p, "    path (string): "))
   assert(string.contains(p, ", optional): "))

@@ -7,6 +7,8 @@ import env
 import fs
 import self.toolkit
 import self.briefing
+import self.registry
+import self.direct
 
 // How much of a solve's time golemide is told to leave for its report: it stops starting
 // attempts that would run past `solve_timeout_s` minus this, so the model hears how the
@@ -84,8 +86,9 @@ fn checks_work(command: String) -> Bool = {
 // exercises whose prompt named the verify command, the model never called solve once and
 // did every edit itself on the conversation model, at 13 times golemide's cost for the
 // same 64/64. The rule was in the system prompt; the failing run is where it is needed.
-fn solve_hint(command: String) -> String =
-  "\n\n(This command failed. solve can make it pass: call solve with verify = " + json.stringify(value.string(command)) + " and the change stated as the task.)"
+fn solve_hint(command: String, solve_ok: Bool) -> String =
+  if not solve_ok then ""
+  else "\n\n(This command failed. solve can make it pass: call solve with verify = " + json.stringify(value.string(command)) + " and the change stated as the task.)"
 
 fn solve_summary(doc: Value) -> String = list.join(outcome_lines(doc) + evidence_lines(doc), "\n")
 
@@ -127,6 +130,49 @@ fn evidence_lines(doc: Value) -> List[String] = {
     }
 }
 
+fn shell_quote(s: String) -> String = "'" + string.replace(s, "'", "'\\''") + "'"
+
+// The env lines for one golemide provider, and the resolved key to keep out of any error
+// (Decision 8, 9). An absent key becomes `none`, which almai accepts.
+effect fn defined_env(spec: String, base_var: String, key_var: String,
+    definitions: List[registry.Definition]) -> Result[(List[String], String), String] =
+  if spec == "" then ok(([], ""))
+  else match registry.find(definitions, spec) {
+    none => ok(([], "")),
+    some(d) => match direct.resolve(d.provider, d.api_key, direct.COMMAND_LIMIT_MS) {
+      err(e) => err(e),
+      ok(key) => {
+        let key = if key == "" then "none" else key
+        ok((["export " + base_var + "=" + shell_quote(d.base_url),
+          "export " + key_var + "=" + shell_quote(key)], key))
+      },
+    },
+  }
+
+// A golemide run. For a defined model, bash sources a 0600 file and execs golemide, so
+// the credentials are on no command line and the file is removed afterwards (Decision 9).
+// `create_temp_file` is exclusive and 0600 from the start, and a failed write never runs
+// golemide (C-2). Only masked output leaves this function (C-3). The runner stays outside.
+effect fn run_golemide(s: toolkit.Setup, solve_args: List[String], env_lines: List[String],
+    secrets: List[String], timeout_s: Int) -> (Int, String) =
+  if list.is_empty(env_lines) then toolkit.run_in(s, "solve", s.golemide, solve_args, timeout_s)!
+  else match fs.create_temp_file("comide-solve-env") {
+    err(e) => (-1, "could not create the credential file: " + e),
+    ok(env_file) => match fs.write_text(env_file, list.join(env_lines, "\n") + "\n") {
+      err(e) => {
+        let _ = fs.remove(env_file)
+        (-1, "could not write the credential file: " + e)
+      },
+      ok(_) => {
+        let (prog, cmd) = if s.runner == "" then (s.golemide, solve_args)
+          else (s.runner, ["solve", "--", s.golemide] + solve_args)
+        let (code, out) = toolkit.watched(s, "bash", ["-c", ". \"$1\" && shift && exec \"$@\"", "env", env_file, prog] + cmd, timeout_s)!
+        let _ = fs.remove(env_file)
+        (code, direct.masked(out, secrets))
+      },
+    },
+  }
+
 // No --model: golemide runs its repair loop on its own default (flash, escalating to
 // glm-5.3 when it stalls), whatever model the conversation is on.
 effect fn solve(s: toolkit.Setup, a: Value) -> toolkit.ToolResult = {
@@ -135,16 +181,25 @@ effect fn solve(s: toolkit.Setup, a: Value) -> toolkit.ToolResult = {
     + (if s.solve_model == "" then [] else ["--model", s.solve_model])
     + (if s.solve_strong == "" then [] else ["--strong-model", s.solve_strong])
     + ["--deadline", int.to_string(int.max(s.solve_timeout_s - REPORT_MARGIN_S, REPORT_MARGIN_S))]
-  let (code, out) = toolkit.run_in(s, "solve", s.golemide, args, s.solve_timeout_s)!
-  // stdout is one JSON object; stderr, which run_program appends, is progress.
-  let parsed = answer_of(out)
-  let text = match parsed {
-    ok(doc) => solve_summary(doc),
-    err(_) => no_answer(code, out, s.solve_timeout_s),
+  match defined_env(s.solve_defined, "AWAMORIDE_BASE_URL", "AWAMORIDE_API_KEY", s.solve_defs) {
+    err(e) => toolkit.failed(e, toolkit.first_line_of(e, 90)),
+    ok((lines, key)) => match defined_env(s.solve_strong_defined, "AWAMORIDE_STRONG_BASE_URL", "AWAMORIDE_STRONG_API_KEY", s.solve_defs) {
+      err(e) => toolkit.failed(e, toolkit.first_line_of(e, 90)),
+      ok((more, strong_key)) => {
+        let secrets = list.filter([key, strong_key], (v) => v != "none" and v != "")
+        let (code, out) = run_golemide(s, args, lines + more, secrets, s.solve_timeout_s)!
+        // stdout is one JSON object; stderr, which run_program appends, is progress.
+        let parsed = answer_of(out)
+        let text = match parsed {
+          ok(doc) => solve_summary(doc),
+          err(_) => no_answer(code, out, s.solve_timeout_s),
+        }
+        let spent = match parsed { ok(doc) => value.get_float(doc, "cost_usd") ?? 0.0, err(_) => 0.0 }
+        let solved = match parsed { ok(doc) => value.get_bool(doc, "ok") ?? false, err(_) => false }
+        toolkit.ToolResult { text: toolkit.capped(s, text)!, brief: toolkit.first_line_of(text, 90), failed: not solved, cost_usd: spent }
+      },
+    },
   }
-  let spent = match parsed { ok(doc) => value.get_float(doc, "cost_usd") ?? 0.0, err(_) => 0.0 }
-  let solved = match parsed { ok(doc) => value.get_bool(doc, "ok") ?? false, err(_) => false }
-  toolkit.ToolResult { text: toolkit.capped(s, text)!, brief: toolkit.first_line_of(text, 90), failed: not solved, cost_usd: spent }
 }
 
 // What the model is told when solve came back with no report. A run that was stopped for
@@ -214,7 +269,9 @@ test "a failing test or build run carries the hint to hand it to solve" {
   assert(checks_work("cd /x && python3 -m pytest -q"))
   assert(checks_work("cargo test --quiet"))
   assert(not checks_work("git status"))
-  assert(string.contains(solve_hint("cargo test"), "verify = \"cargo test\""))
+  assert(string.contains(solve_hint("cargo test", true), "verify = \"cargo test\""))
+  assert_eq(solve_hint("cargo test", false), "")
+  assert_eq(shell_quote("a'b"), "'a'\\''b'")
 }
 
 test "golemide versions are compared part by part" {

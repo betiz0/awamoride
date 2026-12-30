@@ -3,14 +3,16 @@
 
     fake-model.py PORT DIR
 
-An OpenAI-shaped chat-completions endpoint on 127.0.0.1:PORT. Call N writes what it was
-sent to DIR/request-N.json (with the Authorization header it came with, as "authorization")
-and answers with DIR/reply-N.json ({"content": ..., "reasoning": ...}) as a stream, a
-chunk at a time.
+An OpenAI-shaped endpoint on 127.0.0.1:PORT: both `/chat/completions` and `/responses`.
+Call N writes what it was sent to DIR/request-N.json (with the path and the headers it
+came with, including "authorization") and answers with DIR/reply-N.json as a stream, a
+chunk at a time. A reply with "status" other than 200 answers with that status, and its
+"body" (by default an error quoting the Authorization header it received).
 """
 import http.server
 import json
 import sys
+import time
 
 port, directory = int(sys.argv[1]), sys.argv[2]
 count = 0
@@ -21,6 +23,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         global count
         count += 1
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        body["path"] = self.path
+        body["headers"] = dict(self.headers)
         body["authorization"] = self.headers.get("Authorization")
         json.dump(body, open(f"{directory}/request-{count}.json", "w"))
         try:
@@ -30,25 +34,52 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b'{"error": "the stand-in has no such reply"}')
             return
+        status = reply.get("status", 200)
+        if status != 200:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            said = reply.get("body", '{"error": "invalid key ' + str(body["authorization"]) + '"}')
+            self.wfile.write(said.encode())
+            return
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
 
+        delay = reply.get("delay", 0)
+
         def send(chunk):
+            if delay:
+                time.sleep(delay)
             self.wfile.write(("data: " + json.dumps(chunk) + "\n\n").encode())
             self.wfile.flush()
 
-        if reply.get("reasoning"):
-            send({"choices": [{"delta": {"reasoning_content": reply["reasoning"]}}]})
         content = reply.get("content", "")
-        for i in range(0, len(content), 40):
-            send({"choices": [{"delta": {"content": content[i:i + 40]}}]})
-        # "tool_calls": [{"name": ..., "arguments": {...}}] in the reply are sent as tool calls.
         calls = reply.get("tool_calls") or []
-        for i, call in enumerate(calls):
-            send({"choices": [{"delta": {"tool_calls": [{"index": i, "id": f"call-{count}-{i}", "type": "function",
-                                                        "function": {"name": call["name"], "arguments": json.dumps(call.get("arguments", {}))}}]}}]})
-        send({"choices": [{"delta": {}, "finish_reason": "tool_calls" if calls else "stop"}], "usage": {"prompt_tokens": 1000, "completion_tokens": 100}})
+        if self.path.endswith("/responses"):
+            if reply.get("reasoning"):
+                send({"type": "response.reasoning_text.delta", "delta": reply["reasoning"], "output_index": 0})
+            for i in range(0, len(content), 40):
+                send({"type": "response.output_text.delta", "delta": content[i:i + 40], "output_index": 0})
+            for i, call in enumerate(calls):
+                args = json.dumps(call.get("arguments", {}))
+                item = {"type": "function_call", "call_id": f"call-{count}-{i}",
+                        "name": call["name"], "arguments": args}
+                send({"type": "response.output_item.added", "output_index": i, "item": dict(item, arguments="")})
+                send({"type": "response.function_call_arguments.done", "output_index": i, "arguments": args})
+                send({"type": "response.output_item.done", "output_index": i, "item": item})
+            send({"type": "response.completed", "response": {"status": "completed",
+                "usage": {"input_tokens": 1000, "output_tokens": 100}}})
+        else:
+            if reply.get("reasoning"):
+                send({"choices": [{"delta": {"reasoning_content": reply["reasoning"]}}]})
+            for i in range(0, len(content), 40):
+                send({"choices": [{"delta": {"content": content[i:i + 40]}}]})
+            for i, call in enumerate(calls):
+                send({"choices": [{"delta": {"tool_calls": [{"index": i, "id": f"call-{count}-{i}", "type": "function",
+                                                            "function": {"name": call["name"], "arguments": json.dumps(call.get("arguments", {}))}}]}}]})
+            send({"choices": [{"delta": {}, "finish_reason": "tool_calls" if calls else "stop"}],
+                  "usage": {"prompt_tokens": 1000, "completion_tokens": 100}})
         self.wfile.write(b"data: [DONE]\n\n")
 
     def log_message(self, *args):

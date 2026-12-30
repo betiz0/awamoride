@@ -7,7 +7,7 @@ import fs
 import io
 import json
 import self.model
-import self.tools
+import self.registry
 import self.ui
 import self.term
 import self.aside
@@ -16,9 +16,9 @@ import self.options
 
 // `interrupted` is the person pressing Esc or Ctrl+C while the model was still answering;
 // the reply is then empty and nothing of it is recorded.
-type Heard = { reply: model.Reply, printed: Int, interrupted: Bool }
+type Heard = { reply: model.Reply, printed: Int, interrupted: Bool, call: model.Call }
 
-fn no_reply() -> model.Reply = model.Reply { content: "", reasoning: "", calls: [], finish: "", cost_usd: 0.0, input_tokens: 0, cached_tokens: 0, output_tokens: 0, ms: 0 }
+fn no_reply(c: model.Call) -> model.Reply = model.Reply { content: "", reasoning: "", calls: [], finish: "", cost_usd: 0.0, input_tokens: 0, cached_tokens: 0, output_tokens: 0, ms: 0, effort: c.effort }
 
 // What the screen shows so far: how much of the answer is printed, and whether the
 // spinner is on the line.
@@ -37,11 +37,16 @@ effect fn await_reply(opts: options.Options, c: model.Call) -> Result[Heard, Str
     frame = frame + 1
   }
   if shown.spinning then io.print(ui.clear_line(opts.ui))
-  if interrupted then { model.abandon(c)!; ok(Heard { reply: no_reply(), printed: shown.printed, interrupted: true }) }
+  if interrupted then { model.abandon(c)!; ok(Heard { reply: no_reply(c), printed: shown.printed, interrupted: true, call: c }) }
   else if not model.is_done(c)! then { model.abandon(c)!; err("request timeout: no complete answer within " + int.to_string(most) + "s") }
-  else match model.settle(c) {
-    err(e) => err(e),
-    ok(r) => ok(Heard { reply: r, printed: shown.printed, interrupted: false }),
+  else {
+    // An unfinished line was printed as it arrived; end it before the final remainder.
+    let text = model.text_so_far(c)!
+    if model.is_responses(c) and shown.printed > 0 and not string.ends_with(text, "\n") then println("")
+    match model.settle(c, []) {
+      err(e) => err(e),
+      ok(r) => ok(Heard { reply: r, printed: shown.printed, interrupted: false, call: c }),
+    }
   }
 }
 
@@ -133,14 +138,18 @@ effect fn all_after(opts: options.Options) -> String =
     list.join(lines, "\n")
   }
 
-// The whole new lines of the answer, or the spinner while there are none yet.
+// Every new character of a Responses answer as it arrives, incomplete lines included,
+// or the whole new lines of other calls; the spinner while there is none yet (C-4, C-19).
 effect fn progress(opts: options.Options, c: model.Call, shown: Shown, frame: Int, t0: Int) -> Shown = {
   let u = opts.ui
-  let text = model.text_so_far(c)!
-  let upto = match string.last_index_of(text, "\n") { some(i) => i + 1, none => 0 }
-  if upto > shown.printed and string.trim(string.slice(text, shown.printed, upto)) != "" then {
+  let text = model.shown_text_so_far(c)!
+  let upto = if model.is_responses(c) then string.len(text)
+    else match string.last_index_of(text, "\n") { some(i) => i + 1, none => 0 }
+  let delta = string.slice(text, shown.printed, upto)
+  if upto > shown.printed and string.trim(delta) != "" then {
     if shown.spinning then io.print(ui.clear_line(u))
-    println((if shown.printed == 0 then "\n" else "") + convo.answer_lines(u, string.slice(text, shown.printed, upto), shown.printed == 0))
+    if model.is_responses(c) then io.print((if shown.printed == 0 then "\n" + convo.answer_lines(u, "", true) else "") + delta)
+    else println((if shown.printed == 0 then "\n" else "") + convo.answer_lines(u, delta, shown.printed == 0))
     Shown { printed: upto, spinning: false }
   } else if shown.printed == 0 and u.color then {
     io.print(ui.waiting(u, frame / 3, (datetime.now_ms() - t0) / 1000, "Thinking", if opts.tui then hint(opts, "esc to interrupt")! else ""))
@@ -148,13 +157,13 @@ effect fn progress(opts: options.Options, c: model.Call, shown: Shown, frame: In
   } else shown
 }
 
-effect fn ask_once(opts: options.Options, scratch: String, messages: List[Value]) -> Result[Heard, String] = {
-  let c = model.start(opts.model, messages, tools.definitions(), opts.max_tokens, model.effort_or_default(opts.model, opts.effort), scratch)!
+effect fn ask_once(opts: options.Options, scratch: String, read: registry.Read, messages: List[Value], tool_defs: List[Value], step: Int) -> Result[Heard, String] = {
+  let c = model.start_from(read, model.limits()!, opts.model, messages, tool_defs, opts.max_tokens, model.effort_from(read, opts.model, opts.effort)!, scratch, step)!
   await_reply(opts, c)
 }
 
-effect fn call_model(opts: options.Options, scratch: String, messages: List[Value], tries: Int) -> Result[Heard, String] =
-  match ask_once(opts, scratch, messages) {
+effect fn call_model(opts: options.Options, scratch: String, read: registry.Read, messages: List[Value], tool_defs: List[Value], step: Int, tries: Int) -> Result[Heard, String] =
+  match ask_once(opts, scratch, read, messages, tool_defs, step) {
     ok(h) => ok(h),
     err(e) => if tries + 1 < convo.MODEL_TRIES and convo.retryable(e) then {
       // A little jitter, so parallel sessions hit by the same outage do not come back
@@ -162,6 +171,6 @@ effect fn call_model(opts: options.Options, scratch: String, messages: List[Valu
       let wait = convo.retry_wait_ms(tries) + datetime.now_ms() % 1000
       options.show(opts, ui.note_line(opts.ui, string.take(e, 120) + "; trying again in " + int.to_string(wait / 1000) + "s"))!
       env.sleep_ms(wait)
-      call_model(opts, scratch, messages, tries + 1)
+      call_model(opts, scratch, read, messages, tool_defs, step, tries + 1)
     } else err(e),
   }

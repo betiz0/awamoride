@@ -15,9 +15,14 @@ import self.ui
 // (waiting.almd), "" where no keys are read.
 type Options = { root: String, model: String, effort: String, max_steps: Int, max_tokens: Int, yes: Bool, prompt: String, golemide: String, live: Bool, tui: Bool, ui: ui.Ui, runner: String,
   take_up: Bool = false, take_up_id: String = "", goal: String = "", trust_project: Bool = false,
-  plan: Bool = false, read_only: Bool = false, written: Bool = false, confined: Bool = false, aside: String = "" }
+  plan: Bool = false, read_only: Bool = false, written: Bool = false, confined: Bool = false, aside: String = "",
+  model_given: Bool = false, effort_given: Bool = false, solve_ok: Bool = true, effort_model: String = "" }
 
 fn with_model(o: Options, m: String) -> Options = { ...o, model: m }
+
+fn with_effort(o: Options, e: String) -> Options = { ...o, effort: e }
+
+fn with_solve_ok(o: Options, can: Bool) -> Options = { ...o, solve_ok: can }
 
 fn with_terminal(o: Options, tui: Bool, u: ui.Ui) -> Options = { ...o, tui: tui, ui: u }
 
@@ -29,7 +34,11 @@ fn with_terminal(o: Options, tui: Bool, u: ui.Ui) -> Options = { ...o, tui: tui,
 // `last_in` is the input tokens the provider counted on the last call, the size of the
 // conversation as it stands: kept, so a conversation that is already too long gets its
 // hand-over note before the next request's first call and not after it has failed.
-type Session = { messages: List[Value], cost: Float, allow_shell: Bool, steps: Int, check: String, goal: String = "", plan: Bool = false, last_in: Int = 0 }
+type Session = { messages: List[Value], cost: Float, allow_shell: Bool, steps: Int, check: String, goal: String = "", plan: Bool = false, last_in: Int = 0,
+  // The thinking level actually sent in the last successful call, for the record (C-13).
+  effort: String = "",
+  // The model that level was sent to, so /resume does not save it under another model.
+  effort_model: String = "" }
 
 // `read_line` answers `String?`: the loop has to tell an empty line (a person
 // pressing return, `some("")`) from the end of input (`none`).

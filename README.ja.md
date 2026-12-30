@@ -68,9 +68,102 @@ curl -fsSL https://raw.githubusercontent.com/betiz0/awamoride/main/scripts/insta
 | `NAME:MODEL` | それ以外の OpenAI 互換サービス。`NAME_BASE_URL` と `NAME_API_KEY` で指定 |
 | `claude`、`claude:opus` | Claude Code の `claude -p`（Claude のログインで動く）。ツールは comide が実行 |
 
-`solve` は golemide 自身のモデルで動きます。`COMIDE_SOLVE_MODEL`（と `COMIDE_SOLVE_STRONG_MODEL`）に
-同じ形で書けば、別のモデルにできます。`claude` のときは Claude Code のツール・設定・フック・MCP を
-切って動かしますが、全体設定の `CLAUDE.md` と自動メモリは読まれます。
+`--effort LEVEL` は上の `PROVIDER:MODEL` には書いたまま送られます（`claude -p` は受け取りません）。
+1 回の呼び出しは `$COMIDE_CALL_TIMEOUT_S` 秒（既定 900）かかり、その間
+`$COMIDE_CALL_IDLE_S` 秒（既定 120）何も送らなければ打ち切ります。手元の遅いモデルでは
+両方を大きくしてください。
+
+## `models.json` のモデル
+
+上の名前のほかに、awamoride は pi と同じ形式の `models.json` を
+`~/.awamoride/agent/models.json` から読みます。プロジェクトの中の
+`.awamoride/agent/models.json` は読みません（`apiKey` に実行するコマンドを書けるため）。
+pi と同じモデルを使うには、ファイルをリンクします。
+
+```sh
+mkdir -p ~/.awamoride/agent && ln -s ~/.pi/agent/models.json ~/.awamoride/agent/models.json
+```
+
+pi が書く `//` コメントと末尾のカンマを受け付け、モデルを呼ぶたびに読み直すので、
+編集は再起動なしで効きます。モデルの名前は `プロバイダ/モデル`（大文字小文字を区別し、
+最初の `/` より後ろ全体が id）で、`--model` や `/model` に渡せます。
+
+```json
+{
+  // pi の形式。コメントと末尾のカンマが書けます
+  "providers": {
+    "my_hyper": {
+      "baseUrl": "https://api.example.com/v1",
+      "api": "openai-completions",
+      "apiKey": "$MY_KEY",
+      "headers": {"X-Client": "awamoride"},
+      "samplingParams": {"temperature": 0.7},
+      "models": [
+        {"id": "glm-5.3", "name": "GLM 5.3", "reasoning": true,
+          "thinkingLevelMap": {"high": "high"},
+          "samplingParamsByThinkingLevel": {"high": {"top_p": 0.9}}},
+        {"id": "gpt-6-luna", "api": "openai-responses", "maxTokens": 8192,
+          "contextWindow": 32768},
+      ],
+    },
+  },
+}
+```
+
+`comide --list-models` は使える `プロバイダ/モデル` を 1 行ずつ出し、モデルを呼ばずに
+終わります。`api` は `openai-completions` と `openai-responses` が使え、形式はモデル名で
+なく `api` の値で決まります。モデルの `api`、`baseUrl`、`maxTokens`、`contextWindow`、
+`reasoning`、`thinkingLevelMap`、`samplingParams`、`samplingParamsByThinkingLevel`、`input`
+は、モデル側に値があればプロバイダ側の値より優先してそのまま使います。キーごとに合成するのは
+`headers` と `compat` だけで、同じキーではモデルの値が勝ちます。別段階として、使うレベルの
+`samplingParamsByThinkingLevel` が共通の `samplingParams` にキーごとに重なり、モデル名や
+出力上限・互換設定の項目は変えられません。
+読む互換設定は `compat.maxTokensField`、`compat.supportsReasoningEffort`、
+`compat.supportsUsageInStreaming`、`compat.thinkingTokenBudgetField`、`compat.thinkingFormat`
+（`openai` と `openrouter`）です。`maxTokensField` と `supportsReasoningEffort` が無いときは
+ホストから決めます（x.ai、z.ai、Moonshot、Together、NVIDIA、Cloudflare gateway、
+DeepSeek、Chutes）。対応しない `api` や項目は、値を出さずに起動時 1 回だけ名前を知らせます。
+
+`apiKey` と `headers` では、`$NAME` と `${NAME}` が環境変数、`$$` と `$!` が文字の `$` と `!`、
+先頭が `!` の値はコマンドの標準出力になります（コマンドはリクエストのときに 10 秒の制限で
+実行し、一覧を出すときは実行しません）。`apiKey` が無ければ `Authorization` を付けないので
+ローカルのサーバーにそのまま使えます。解決した値は画面・会話の記録・エラーに出さず、
+`--confined` の端末からは `~/.awamoride/agent` を読めません。
+
+既定のモデルと思考レベルは `~/.awamoride/agent/settings.json` に pi と同じ
+`defaultProvider`、`defaultModel`、`defaultThinkingLevel` で保存します（`/model` や
+`/thinking` の `Ctrl+S`）。同じファイルの他のキーは残します。起動時のモデルは `--model`、
+再開する会話のモデル、保存された既定、`cf:glm-5.3` の順で決まり、思考レベルは
+`--effort`、会話のレベル、保存された既定（`models.json` のモデルのみ）の順です。
+`--model` は再開する会話より優先し、保存された既定は変えません。`--continue`、
+`--resume`、`/resume` で会話を再開するときは、その会話のモデルと思考レベルも戻ります。
+思考レベルの無い古い記録は、`models.json` の定義モデルでは保存された既定
+（`defaultThinkingLevel`）、今までのモデルでは従来の既定のレベルで続きます。消えたモデルは
+理由を出したうえで会話の内容を保ったまま続きます。
+
+会話で引数なしの `/model` を打つと、今のモデルと定義したモデルを一覧から選べます
+（端末でないときは今のモデルと使える名前を文字で出します）。プロバイダ・id・`name` で
+絞り込み、↑↓で動かし、Enter でこの会話のモデルを切り替え、`Ctrl+S` で既定として保存し、
+Esc でやめます。対応しない `api` や認証情報が足りないモデルは理由つきで薄く出て選べません。
+`/model プロバイダ/モデル` と書けば直接切り替えられます。入力欄の下の行と `/status` には、
+実際に使われているモデルと思考レベルが出ます。
+
+`/thinking [レベル]` はこの会話の思考レベルを変えます。引数なしで端末なら同じ一覧が出て、
+`Ctrl+S` で `defaultThinkingLevel` に保存します。`models.json` のモデルでは `reasoning` と
+`thinkingLevelMap` が許すレベル（`off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`）
+だけを選べ、切り替えた先で使えないレベルは近い上のレベル（無ければ下）に寄せられ、実際の
+レベルが表示されます。`プロバイダ:モデル` では `/thinking LEVEL` は `--effort LEVEL` と同じ
+値が送られます。
+
+`solve` は、golemide が呼べるときは会話のモデルで動きます。`プロバイダ:モデル`、または
+`models.json` で `api` が `openai-completions` で `headers` を持たないモデルがそれにあたります。
+`openai-responses` や `headers` を持つモデルでは `solve` は示されず、会話のモデルが `edit` と `write`
+で直接編集します。`COMIDE_SOLVE_MODEL` に同じ形で別のモデルを書けば、そのモデルだけで判定して
+`solve` に使います。`COMIDE_SOLVE_STRONG_MODEL` は強いモデルを指し、golemide が呼べなければ
+`solve` のモデルに代わります。`models.json` のモデルでは、接続先・id・認証情報を一時的な 0600 の
+ファイル経由で golemide に渡すためコマンドラインには載りませんが、`samplingParams` と思考レベルは
+golemide には効きません。`claude` のときは Claude Code のツール・設定・フック・MCP を切って
+動かしますが、全体設定の `CLAUDE.md` と自動メモリは読まれます。
 
 任意：読む・地図を作る・出力を要約するために [hew](https://github.com/O6lvl4/hew)、
 [gramide](https://github.com/O6lvl4/gramide)、[ctxgate](https://github.com/O6lvl4/ctxgate) を `PATH` に。
@@ -139,10 +232,11 @@ comide が `openspec` を呼ぶのは `OPENSPEC_TELEMETRY=0` を付けてで、�
 ## 長い会話
 
 会話が長くなると、古いツール出力は冒頭の数行に切り詰めます。それでも足りず、
-1 回の呼び出しの入力が `$COMIDE_COMPACT_TOKENS`（既定 120,000）を超えると、会話を
-引き継ぎメモに置き換えます。メモには、頼まれたこと、決まったこと、分かったこと、
-変更したこと、途中だったことを書きます。作業中の頼みごとは一字一句そのまま戻し、
-作業を続けます。`/compact` で手動でも実行できます。
+1 回の呼び出しの入力が `$COMIDE_COMPACT_TOKENS`（既定 120,000。モデルの `contextWindow` の
+75% が小さければその値）を超えると、会話を引き継ぎメモに置き換えます。メモには、
+頼まれたこと、決まったこと、分かったこと、変更したこと、途中だったことを書きます。
+作業中の頼みごとは一字一句そのまま戻し、作業を続けます。`/compact` で手動でも実行でき、
+`/context` に今のしきい値が出ます。
 
 メモを書くのは `$COMIDE_SUMMARY_MODEL` です。未設定なら会話のモデルが書きます。
 メモより前のツール出力は残らないので、モデルには読み直すよう伝えます。
@@ -154,9 +248,10 @@ comide が `openspec` を呼ぶのは `OPENSPEC_TELEMETRY=0` を付けてで、�
 `comide --continue` はそのプロジェクトの直近の会話を、`comide --resume ID` は指定した
 会話を続けます。どちらも `run` と一緒に使えます。
 
-戻るのは、メッセージ、それまでの費用、作業を確かめるコマンドです。システムプロンプトは
-書き直すので、その後に変わった指示ファイルやスキルは、いまの内容で読みます。
-コマンドを実行する許可は保存せず、あらためて確認します。
+戻るのは、メッセージ、その会話のモデルと思考レベル、それまでの費用、作業を確かめる
+コマンドです。システムプロンプトは書き直すので、その後に変わった指示ファイルやスキルは、
+いまの内容で読みます。コマンドを実行する許可は保存せず、あらためて確認します。
+`--model` や `--effort` を付ければ、会話から戻る値より優先します。
 
 「直近」は、最後に開始した会話です。保存するのは会話の全体で、ツールの出力のすべてと、
 あなた自身の指示ファイルやメモを含むシステムプロンプトが入ります。ファイルはあなただけが

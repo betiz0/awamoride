@@ -58,13 +58,22 @@ fn at_finish(w: Work, rounds: Int) -> Finish =
   else if w.failing and w.changed then Remind(w.check)
   else Done
 
-fn check_failed_note(command: String, output: String) -> String =
+fn check_failed_note(command: String, output: String, solve_ok: Bool) -> String =
   "comide ran `" + command + "` after your last change, and it fails:\n\n" + output
-    + "\n\nThe work is not done. Fix it (solve can take it, with verify = " + json.stringify(value.string(command))
-    + "), or, if it cannot pass, say why."
+    + "\n\nThe work is not done. " + (if solve_ok then "Fix it (solve can take it, with verify = " + json.stringify(value.string(command)) + "), or, if it cannot pass, say why."
+      else "Fix it with edit and write, or, if it cannot pass, say why.")
 
-fn still_failing_note(command: String) -> String =
-  "The last run of `" + command + "` failed, and nothing has run it since. The work is not done: fix it (solve can take it), or, if it cannot pass, say why."
+fn still_failing_note(command: String, solve_ok: Bool) -> String =
+  "The last run of `" + command + "` failed, and nothing has run it since. The work is not done: "
+    + (if solve_ok then "fix it (solve can take it), or, if it cannot pass, say why."
+      else "fix it with edit and write, or, if it cannot pass, say why.")
+
+test "a failing check suggests solve only when golemide can be called" {
+  assert(string.contains(check_failed_note("cargo test", "boom", true), "solve can take it"))
+  assert(not string.contains(check_failed_note("cargo test", "boom", false), "solve"))
+  assert(string.contains(still_failing_note("cargo test", true), "solve can take it"))
+  assert(not string.contains(still_failing_note("cargo test", false), "solve"))
+}
 
 // ---- going round in circles ----------------------------------------------------------------
 

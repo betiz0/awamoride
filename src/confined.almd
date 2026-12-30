@@ -141,6 +141,18 @@ effect fn answers(door: Door) -> Bool = match post(door, "{\"jsonrpc\":\"2.0\",\
   err(_) => false,
 }
 
+// Where keys are kept, under the user's home. The terminal can read the project and the
+// system's directories, but never these; models.json may hold commands that return keys.
+fn deny_dirs(home: String) -> List[String] =
+  if home == "" then []
+  else [
+    home + "/.config/golemide",
+    home + "/.config/comide",
+    home + "/.awamoride/agent",
+    home + "/.comide",
+    home + "/.ssh",
+  ]
+
 // Starts nautra with the terminal published, and waits until it answers. `dir` is the
 // conversation's scratch directory: the composition and the token are written there, the
 // token readable by this user only and passed by file, so that it is on no command line.
@@ -156,7 +168,7 @@ effect fn open(root: String, dir: String, state: String) -> Result[Door, String]
   guard string.len(token) >= 32 else err("--confined could not make a token for its door")
   let home = env.get("HOME") ?? ""
   let net = list.filter(string.split(env.get("COMIDE_CONFINED_NET") ?? "", " "), (h) => string.trim(h) != "")
-  let deny = list.filter([home + "/.config/golemide", home + "/.config/comide", home + "/.comide", home + "/.ssh"], (d) => home != "" and fs.exists(d))
+  let deny = list.filter(deny_dirs(home), (d) => fs.exists(d))
   let open_reads = (env.get("COMIDE_CONFINED_READS") ?? "") == "open"
   fs.mkdir_p(state)!
   let token_file = dir + "/door-token"
@@ -204,6 +216,16 @@ test "the composition names one tool, the project first among its mounts, and no
   assert(string.contains(c, "net = []"))
   assert(string.contains(c, "porta = [\"--deny-read\", \"/home/u/.ssh\"]"))
   assert(not string.contains(c, "reads"))
+}
+
+test "the read denies cover the user's keys, including the models and settings directory" {
+  let denies = deny_dirs("/home/u")
+  assert(list.contains(denies, "/home/u/.awamoride/agent"))
+  assert(list.contains(denies, "/home/u/.config/golemide"))
+  assert(list.contains(denies, "/home/u/.config/comide"))
+  assert(list.contains(denies, "/home/u/.comide"))
+  assert(list.contains(denies, "/home/u/.ssh"))
+  assert_eq(deny_dirs(""), [])
 }
 
 test "an answer is its text; an error is said as one" {
