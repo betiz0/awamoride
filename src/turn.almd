@@ -165,10 +165,10 @@ effect fn step(opts: options.Options, setup: toolkit.Setup, s: options.Session, 
     let t2 = if needs_note(t.messages, tool_defs, too_long, t.last_in, defined, windowed, history) then
       handed_over(opts, setup, read, t)! else t
     let step = s.steps + t2.steps + 1
-    match waiting.call_model(opts, setup.scratch, read, t2.messages, tool_defs, step, 0) {
+    match waiting.call_model(opts, setup.scratch, read, t2.messages, tool_defs, step, 0, false) {
       err(e) => {
-        options.show(opts, "\n" + ui.result_line(u, "the model could not be reached: " + string.take(e, 300), true))!
-        ended(t2, options.ENDED_MODEL_ERROR)
+        options.show(opts, "\n" + ui.result_line(u, convo.failure_line(e), true))!
+        ended(t2, convo.failure_ended(e))
       },
       ok(h) => if h.interrupted then {
         options.show(opts, ui.result_line(u, "Interrupted · what should comide do instead?", true))!

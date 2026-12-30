@@ -99,9 +99,71 @@ test "history comes back with ↑ and the unsent text with ↓" {
   assert_eq(textbox.text(back.ed), "draft")
 }
 
+test "slash selection resets only when matches change and recalled text stays shut" {
+  let commands = slash_commands()
+  let typed = editor.on_key(editor.Box { ed: textbox.of("/"), history_at: 0, draft: "", armed: false, pick: 2 },
+    term.Key { kind: "char", text: "m" }, [], commands).0
+  assert_eq(textbox.text(typed.ed), "/m")
+  assert_eq(typed.pick, 0)
+  assert(not typed.shut)
+
+  let opsx = [editor.Command { name: "/opsx-propose", about: "" }, editor.Command { name: "/opsx-apply", about: "" }]
+  let same = editor.on_key(editor.Box { ed: textbox.of("/opsx"), history_at: 0, draft: "", armed: false, pick: 1 },
+    term.Key { kind: "char", text: "-" }, [], opsx).0
+  assert_eq(same.pick, 1)
+
+  let hidden = editor.Box { ed: textbox.of("/m"), history_at: 0, draft: "", armed: false, pick: 1, shut: true }
+  let left = editor.on_key(hidden, term.key("left"), [], commands).0
+  let right = editor.on_key(left, term.key("right"), [], commands).0
+  assert(right.shut)
+  assert_eq(right.pick, 1)
+
+  let history = ["/model"]
+  let draft = editor.Box { ed: textbox.of("/draft"), history_at: 1, draft: "", armed: false }
+  let recalled = editor.on_key(draft, term.key("up"), history, commands).0
+  assert_eq(textbox.text(recalled.ed), "/model")
+  assert(recalled.shut)
+  let restored = editor.on_key(recalled, term.key("down"), history, commands).0
+  assert_eq(textbox.text(restored.ed), "/draft")
+  assert(restored.shut)
+  let recalled_again = editor.on_key(restored, term.key("up"), history, commands).0
+  let edited = editor.on_key(recalled_again, term.key("backspace"), history, commands).0
+  assert_eq(textbox.text(edited.ed), "/mode")
+  assert(not edited.shut)
+}
+
+test "visible slash suggestions wrap, complete, close, and leave Enter to send" {
+  let commands = [editor.Command { name: "/memory", about: "" }, editor.Command { name: "/model", about: "" }, editor.Command { name: "/mcp", about: "" }]
+  let base = editor.Box { ed: textbox.Ed { chars: string.to_list("/m"), cursor: 1 }, history_at: 1, draft: "draft", armed: false }
+  let up = editor.on_list_key(base, term.key("up"), commands) ?? base
+  assert_eq(up.pick, 2)
+  assert_eq(textbox.text(up.ed), "/m")
+  assert_eq(up.ed.cursor, 1)
+  assert_eq(up.history_at, 1)
+  let down = editor.on_list_key(up, term.key("down"), commands) ?? up
+  assert_eq(down.pick, 0)
+  assert_eq(textbox.text(down.ed), "/m")
+  assert_eq(down.ed.cursor, 1)
+  assert_eq(down.history_at, 1)
+
+  let selected = editor.Box { ed: textbox.of("/m"), history_at: 0, draft: "", armed: false, pick: 1 }
+  let tabbed = editor.on_list_key(selected, term.key("tab"), commands) ?? selected
+  assert_eq(textbox.text(tabbed.ed), "/model ")
+
+  let closed = editor.on_list_key(selected, term.key("esc"), commands) ?? selected
+  assert_eq(textbox.text(closed.ed), "/m")
+  assert_eq(closed.ed.cursor, selected.ed.cursor)
+  assert(closed.shut)
+  assert_eq(closed.pick, 0)
+
+  assert(option.is_none(editor.on_list_key(selected, term.key("enter"), commands)))
+  assert_eq(editor.on_key(selected, term.key("enter"), [], commands).1,
+    some(editor.Prompted { kind: "send", text: "/m" }))
+}
+
 fn bounded(e: textbox.Ed, width: Int, height: Int) -> editor.Frame = {
   let cmds = [editor.Command { name: "/日本語", about: string.repeat("長", 40) }]
-  let f = editor.frame(ui.Ui { color: false, width: width }, height, e, "長い説明", string.repeat("s", 80), cmds)
+  let f = editor.frame(ui.Ui { color: false, width: width }, height, e, "長い説明", string.repeat("s", 80), cmds, 0)
   assert(list.len(f.lines) <= height)
   for line in f.lines { assert(ui.columns(line) <= width) }
   assert(f.line >= 0 and f.line < list.len(f.lines))
@@ -129,7 +191,7 @@ test "frame fits wide text, pasted controls, hints and the cursor in a long hist
 test "the window centers the cursor so the lines below it stay visible" {
   let entry = thirty_lines()
   let e = textbox.Ed { chars: string.to_list(entry), cursor: 7 * 19 }
-  let f = editor.frame(ui.Ui { color: false, width: 35 }, 20, e, "説明", "", [])
+  let f = editor.frame(ui.Ui { color: false, width: 35 }, 20, e, "説明", "", [], 0)
   assert_eq(list.len(f.lines), 20)
   assert(string.contains(list.get(f.lines, 1) ?? "", "line11"))
   assert_eq(f.line, 9)
@@ -139,7 +201,7 @@ test "the window centers the cursor so the lines below it stay visible" {
 
 test "the window ends at the last line when the cursor is at the end of a long text" {
   let entry = thirty_lines()
-  let f = editor.frame(ui.Ui { color: false, width: 35 }, 20, textbox.of(entry), "説明", "", [])
+  let f = editor.frame(ui.Ui { color: false, width: 35 }, 20, textbox.of(entry), "説明", "", [], 0)
   assert_eq(list.len(f.lines), 20)
   assert_eq(f.line, 18)
   assert(string.contains(list.get(f.lines, 18) ?? "", "line29"))
@@ -149,11 +211,53 @@ test "the window ends at the last line when the cursor is at the end of a long t
 test "a four-row window still shows the line below the cursor" {
   let entry = thirty_lines()
   let e = textbox.Ed { chars: string.to_list(entry), cursor: 7 * 19 }
-  let f = editor.frame(ui.Ui { color: false, width: 35 }, 4, e, "説明", "", [])
+  let f = editor.frame(ui.Ui { color: false, width: 35 }, 4, e, "説明", "", [], 0)
   assert_eq(list.len(f.lines), 4)
   assert_eq(f.line, 1)
   assert(string.contains(list.get(f.lines, 1) ?? "", "line19"))
   assert(string.contains(list.get(f.lines, 2) ?? "", "line20"))
+}
+
+fn slash_commands() -> List[editor.Command] = [
+  editor.Command { name: "/help", about: "" }, editor.Command { name: "/clear", about: "" },
+  editor.Command { name: "/compact", about: "" }, editor.Command { name: "/cost", about: "" },
+  editor.Command { name: "/go", about: "" }, editor.Command { name: "/goal", about: "" },
+  editor.Command { name: "/memory", about: "" }, editor.Command { name: "/model", about: "" },
+  editor.Command { name: "/yes", about: "" }, editor.Command { name: "/plan", about: "" },
+  editor.Command { name: "/transcript", about: "" }, editor.Command { name: "/rewind", about: "" },
+  editor.Command { name: "/resume", about: "" }, editor.Command { name: "/export", about: "" },
+  editor.Command { name: "/copy", about: "" }, editor.Command { name: "/init", about: "" },
+  editor.Command { name: "/review", about: "" }, editor.Command { name: "/context", about: "" },
+  editor.Command { name: "/status", about: "" }, editor.Command { name: "/permissions", about: "" },
+  editor.Command { name: "/hooks", about: "" }, editor.Command { name: "/mcp", about: "" },
+  editor.Command { name: "/skills", about: "" }, editor.Command { name: "/agents", about: "" },
+  editor.Command { name: "/doctor", about: "" }, editor.Command { name: "/exit", about: "" },
+]
+
+test "frame scrolls selected slash matches into view and marks one row without color" {
+  let commands = slash_commands()
+  let ninth = editor.frame(ui.Ui { color: false, width: 80 }, 24, textbox.of("/"), "", "", commands, 8)
+  assert(ninth.listed)
+  assert_eq(list.len(ninth.lines), 12)
+  assert(string.contains(list.get(ninth.lines, 7) ?? "", "❯ /yes"))
+  var marked = 0
+  for line in ninth.lines { if string.starts_with(line, "❯ /") then marked = marked + 1 }
+  assert_eq(marked, 1)
+
+  let last = editor.frame(ui.Ui { color: false, width: 80 }, 24, textbox.of("/"), "", "", commands, 25)
+  assert(last.listed)
+  assert_eq(list.len(last.lines), 12)
+  assert(string.contains(list.get(last.lines, 11) ?? "", "❯ /exit"))
+
+  let one = editor.frame(ui.Ui { color: false, width: 80 }, 5, textbox.of("/m"), "", "", commands, 1)
+  assert(one.listed)
+  assert_eq(list.len(one.lines), 5)
+  assert(string.contains(list.get(one.lines, 4) ?? "", "❯ /model"))
+
+  let too_short = editor.frame(ui.Ui { color: false, width: 80 }, 4, textbox.of("/m"), "", "", commands, 0)
+  assert(not too_short.listed)
+  let too_narrow = editor.frame(ui.Ui { color: false, width: 7 }, 24, textbox.of("/"), "", "", commands, 0)
+  assert(not too_narrow.listed)
 }
 
 test "a windowed history entry sends in full or returns to the multiline draft" {

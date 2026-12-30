@@ -8,7 +8,9 @@ Call N writes what it was sent to DIR/request-N.json (with the path and the head
 came with, including "authorization") and answers with DIR/reply-N.json as a stream, a
 chunk at a time. A reply with "status" other than 200 answers with that status, and its
 "body" (by default an error quoting the Authorization header it received, or the text in
-"error"). One with "delay" is sent that many seconds late.
+"error"). One with "stream_error" is an error of that text inside a stream begun with a
+200; one with "delay" is sent that many seconds late, and one with "chunk_delay" waits that
+many seconds before each chunk.
 """
 import http.server
 import json
@@ -50,14 +52,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
 
-        delay = reply.get("delay", 0)
+        chunk_delay = reply.get("chunk_delay", 0)
 
         def send(chunk):
-            if delay:
-                time.sleep(delay)
+            if chunk_delay:
+                time.sleep(chunk_delay)
             self.wfile.write(("data: " + json.dumps(chunk) + "\n\n").encode())
             self.wfile.flush()
 
+        if "stream_error" in reply:
+            send({"error": {"message": reply["stream_error"]}})
+            return
         content = reply.get("content", "")
         calls = reply.get("tool_calls") or []
         if self.path.endswith("/responses"):

@@ -276,6 +276,7 @@ The record also says, as `ended`, why the last request sent to the model ended:
 - `answer`: the model gave its last answer
 - `step_limit`: the limit of `--max-steps` was reached
 - `model_error`: the model could not be reached (what the provider said is not kept there)
+- `blocked`: the provider blocked the reply, or the request, for its content (nor is it here)
 - `interrupted`: you stopped it
 - `unreadable`: reply after reply of the model could not be read
 - `repeating`: the model kept making the same calls
@@ -575,8 +576,11 @@ a project's servers are not used until the project is trusted.
 ## Keys
 
 Enter sends · Shift+Enter or Alt+Enter (Option on a Mac) adds a line, as does `\` then
-Enter · ↑↓ history · Tab completes `/commands` ·
-Esc interrupts a turn · Ctrl+D leaves. `/help` lists the rest.
+Enter · ↑↓ history · Ctrl+D leaves. `/help` lists the rest.
+
+While slash suggestions are shown in the input box, ↑↓ chooses a command, Tab completes
+the selected command, and Esc closes the list without changing the text. With no list
+shown, Tab completes the first matching `/command`. `@` then Tab completes a file's name.
 
 You need not stop comide to tell it something. While it works, type: the line shows
 beside the progress, and Enter hands it over. The model reads it with the results of

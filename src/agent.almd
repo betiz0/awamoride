@@ -148,11 +148,12 @@ let NOT_HERE = [
 ]
 
 let KEYS_HELP = """
-  enter send · shift+enter, alt+enter or \\ then enter a new line · ↑↓ history · tab complete a command
+  enter send · shift+enter, alt+enter or \\ then enter a new line · ↑↓ history
+  with slash suggestions shown: ↑↓ choose · tab complete the selected command · esc close the list
   while comide works: type and press enter to tell it more at the next step, without stopping it
   esc: stop; with something typed, stop and send it now · ↑: take back what was handed over · ctrl+c: stop only
   tab: put what is typed by for after the request
-  at the box: esc twice on an empty line is /rewind · !command runs a command of your own · @ then tab names a file
+  at the box: tab completes the first command when no list is shown · esc twice on an empty line is /rewind · !command runs your command · @ then tab names a file
   ctrl+c twice or ctrl+d on an empty box: leave
 """
 

@@ -165,10 +165,11 @@ fn with_told(messages: List[Value], said_: String) -> List[Value] =
 // One model call, watched: a spinner while it thinks, the answer as it is written for
 // a Responses model, and Esc to stop it. `none` is the person stopping it. The second
 // part of a successful result is the answer prefix already shown for this call, so the
-// final display does not repeat it (C-4).
+// final display does not repeat it (C-4). `tries` and `was_blocked` are what came of this
+// call so far: 0 and false to begin with.
 type Heard = { reply: exchange.Reply?, shown: String, effort: String, step: Int, responses: Bool, secrets: List[String] = [] }
 
-effect fn heard(opts: options.Options, scratch: String, read: registry.Read, n: Int, messages: List[Value], tries: Int) -> Result[Heard, String] = {
+effect fn heard(opts: options.Options, scratch: String, read: registry.Read, n: Int, messages: List[Value], tries: Int, was_blocked: Bool) -> Result[Heard, String] = {
   let fake = string.trim(env.get("COMIDE_FAKE") ?? "")
   if fake != "" then ok(Heard { reply: some(talk.ask(n, opts.model, messages, [], MAX_TOKENS, opts.effort)!), shown: "", effort: opts.effort, step: n, responses: false, secrets: [] })
   else {
@@ -217,11 +218,11 @@ effect fn heard(opts: options.Options, scratch: String, read: registry.Read, n: 
     }
     match once {
       ok(r) => ok(r),
-      err(e) => if tries + 1 < convo.MODEL_TRIES and convo.retryable(e) then {
+      err(e) => if convo.try_again(e, tries, was_blocked) then {
         let wait = convo.retry_wait_ms(tries) + datetime.now_ms() % 1000
-        options.show(opts, ui.note_line(opts.ui, string.take(e, 120) + "; trying again in " + int.to_string(wait / 1000) + "s"))!
+        options.show(opts, ui.note_line(opts.ui, convo.again_line(e, wait)))!
         env.sleep_ms(wait)
-        heard(opts, scratch, read, n, messages, tries + 1)
+        heard(opts, scratch, read, n, messages, tries + 1, was_blocked or convo.reply_blocked(e))
       } else err(e),
     }
   }
@@ -562,10 +563,10 @@ effect fn turn(opts: options.Options, setup0: toolkit.Setup, s: options.Session,
             },
           }
         }
-        match heard(opts, setup.scratch, read, s.steps + steps + 1, messages, 0) {
+        match heard(opts, setup.scratch, read, s.steps + steps + 1, messages, 0, false) {
         err(e) => {
-          options.show(opts, "\n" + ui.result_line(u, "the model could not be reached: " + string.take(e, 300), true))!
-          ended = options.ENDED_MODEL_ERROR
+          options.show(opts, "\n" + ui.result_line(u, convo.failure_line(e), true))!
+          ended = convo.failure_ended(e)
           done = true
         },
         ok(h) if h.reply == none => {

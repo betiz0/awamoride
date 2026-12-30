@@ -148,7 +148,7 @@ test "what is kept comes back, except the permission to run commands" {
 
 test "why the last request ended is kept, and a record from before it was kept is read" {
   let s = options.Session { messages: [msg("user", "fix a.py")], cost: 0.25, allow_shell: false, steps: 3, check: "", goal: "" }
-  for why in [options.ENDED_ANSWER, options.ENDED_STEP_LIMIT, options.ENDED_MODEL_ERROR, options.ENDED_INTERRUPTED, options.ENDED_UNREADABLE, options.ENDED_REPEATING] {
+  for why in [options.ENDED_ANSWER, options.ENDED_STEP_LIMIT, options.ENDED_MODEL_ERROR, options.ENDED_BLOCKED, options.ENDED_INTERRUPTED, options.ENDED_UNREADABLE, options.ENDED_REPEATING] {
     let back = kept_of("/f.json", json.parse(json.stringify(document("/w/p", "m:x", "high", "1700", 99, { ...s, ended: why }))) ?? value.null())
     assert_eq(back.session.ended, why)
   }

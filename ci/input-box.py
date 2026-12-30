@@ -100,6 +100,61 @@ def capture(size, entry, keys):
         return raw.split("\033[>1u", 1)[1].split("\033[<u", 1)[0]
 
 
+def replay(size, entry, keys, log=()):
+    screen = Screen(*map(int, size.split("x")))
+    if log:
+        screen.feed("\r\n".join(log) + "\r\n")
+    snapshots = []
+    data = capture(size, entry, keys)
+    for frame in data.split("\033[?7h")[:-1]:
+        screen.feed(frame + "\033[?7h")
+        snapshots.append(screen.history + screen.rows)
+    return data, snapshots
+
+
+def slash_rows(rows):
+    return [row for row in rows if row.startswith(("  /", "❯ /"))]
+
+
+def input_value(rows):
+    for row in rows:
+        if "│ ❯ " in row:
+            return row.split("│ ❯ ", 1)[1].split("│", 1)[0].rstrip()
+    return None
+
+
+def slash_navigation():
+    log = [f"conversation {i}" for i in range(8)]
+    keys = "/\033[A" + "\033[B" * 10 + "@0.5,\x03@1.5,\x03@2,\x03@2.5"
+    _, snapshots = replay("80x24", [], keys, log)
+    assert any(len(slash_rows(rows)) == 8 and slash_rows(rows)[-1].startswith("❯ /exit") for rows in snapshots)
+    assert any(len(slash_rows(rows)) == 8 and any(row.startswith("❯ /yes") for row in slash_rows(rows)) for rows in snapshots)
+    for rows in snapshots:
+        assert rows[:len(log)] == log, rows
+        boxes = sum(row.startswith("╭") for row in rows)
+        assert boxes <= 1, rows
+
+
+def slash_close_and_history():
+    keys = "/m@0.5,\x1b@0.9,\x1b[A@1.3,\x1b[B@1.7,\x03@2.2,\x03@2.7,\x03@3.2"
+    _, snapshots = replay("80x24", ["fix it"], keys)
+    assert any(input_value(rows) == "/m" and not slash_rows(rows) for rows in snapshots)
+    assert any(input_value(rows) == "fix it" and not slash_rows(rows) for rows in snapshots)
+
+
+def slash_history_walk():
+    keys = "\033[A" * 3 + "\033[B" * 3 + "@0.5,\x04@1.5"
+    _, snapshots = replay("80x24", ["first", "/help", "/model"], keys)
+    assert snapshots and all(not slash_rows(rows) for rows in snapshots)
+
+
+def slash_short_terminal():
+    keys = "/m@0.5,\x1b[A@0.8,\x01@1.1,\x0b@1.3,/mo@1.5,\t@1.8,\x03@2.2,\x03@2.7,\x03@3.2"
+    _, snapshots = replay("80x4", ["fix it"], keys)
+    assert any(input_value(rows) == "/model" for rows in snapshots)
+    assert all(not slash_rows(rows) for rows in snapshots)
+
+
 def narrow():
     entry = "!echo " + "x" * 76
     keys = ("\033[A\033[B" * 5) + "\033[A\033[A\r@2,\x04@4"
@@ -275,3 +330,7 @@ if __name__ == "__main__":
         resize_case(lines, (60, 24), [(90, 24, True)])
     wide_text()
     capped()
+    slash_navigation()
+    slash_close_and_history()
+    slash_history_walk()
+    slash_short_terminal()
