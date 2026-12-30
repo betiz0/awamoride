@@ -137,10 +137,10 @@ effect fn step(opts: options.Options, setup: toolkit.Setup, s: options.Session, 
   if stopping or (opts.max_steps > 0 and t.steps >= opts.max_steps) then {
     options.show(opts, "\n" + ui.note_line(u, "stopped after " + int.to_string(t.steps) + " steps without a final answer; say how to continue"))!
     ended(t, if stopping then options.ENDED_INTERRUPTED else options.ENDED_STEP_LIMIT)
-  } else match waiting.call_model(opts, setup.scratch, t.messages, 0) {
+  } else match waiting.call_model(opts, setup.scratch, t.messages, 0, false) {
     err(e) => {
-      options.show(opts, "\n" + ui.result_line(u, "the model could not be reached: " + string.take(e, 300), true))!
-      ended(t, options.ENDED_MODEL_ERROR)
+      options.show(opts, "\n" + ui.result_line(u, convo.failure_line(e), true))!
+      ended(t, convo.failure_ended(e))
     },
     ok(h) => if h.interrupted then {
       options.show(opts, ui.result_line(u, "Interrupted · what should comide do instead?", true))!

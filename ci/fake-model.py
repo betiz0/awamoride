@@ -7,7 +7,8 @@ An OpenAI-shaped chat-completions endpoint on 127.0.0.1:PORT. Call N writes what
 sent to DIR/request-N.json (with the Authorization header it came with, as "authorization")
 and answers with DIR/reply-N.json ({"content": ..., "reasoning": ...}) as a stream, a
 chunk at a time. A reply with "status" is sent as that HTTP error, with "error" as its
-text; one with "delay" is sent that many seconds late.
+text; one with "stream_error" as an error of that text inside a stream begun with a 200;
+one with "delay" is sent that many seconds late.
 """
 import http.server
 import json
@@ -46,6 +47,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(("data: " + json.dumps(chunk) + "\n\n").encode())
             self.wfile.flush()
 
+        if "stream_error" in reply:
+            send({"error": {"message": reply["stream_error"]}})
+            return
         if reply.get("reasoning"):
             send({"choices": [{"delta": {"reasoning_content": reply["reasoning"]}}]})
         content = reply.get("content", "")

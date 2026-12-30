@@ -465,6 +465,81 @@ has "a provider's refusal is shown" "the model could not be reached: .*sk-stand-
 same "a model that could not be reached" "model_error" "$(ended refused)"
 same "and what the provider said is not in the record" "" "$(grep -rl "sk-stand-in" "$tmp/home/.comide/sessions" 2>/dev/null)"
 
+say "== a reply the provider blocks"
+# A provider that blocks what the model wrote ("Request blocked.") is asked once more; one
+# that refuses for its content policy is not. Each case has a stand-in, a port and a project
+# of its own, and they run side by side: most of their time is the wait before a new try.
+blocked_port=${BLOCKED_PORT:-18951}
+blocked_pids=
+blocks() { # blocks NAME LOOP: one request, against the replies of NAME
+  mkdir -p "$tmp/$1-fake" "$tmp/$1"
+  python3 - "$tmp/$1-fake" "$1" <<'EOF'
+import json, sys
+def say(commands, done=False, analysis="a"):
+    return {"content": json.dumps({"analysis": analysis, "plan": "p", "commands": commands, "task_complete": done})}
+block = {"status": 400, "error": "Request blocked."}
+replies = {
+    "block-once": [block, say([{"command": "echo hi > made.txt"}]), say([], True, "Made it."), say([], True, "Made it.")],
+    "block-once-tools": [block, {"content": "", "tool_calls": [{"name": "shell", "arguments": {"command": "echo hi > made.txt"}}]}] + [{"content": "Made it."}] * 3,
+    "block-500-block": [block, {"status": 500, "error": "oops"}, block],
+    "block-on": [block] * 3,
+    "block-on-tools": [block] * 3,
+    "block-policy": [{"status": 400, "error": "refused by content_policy (upstream status 500)"}] * 2,
+    "other-400": [{"status": 400, "error": "no such parameter (upstream status 503)"}] * 2,
+    "block-stream": [{"stream_error": "Request blocked."}] * 2,
+    "block-stream-tools": [{"stream_error": "Request blocked."}] * 2,
+}[sys.argv[2]]
+for i, r in enumerate(replies, 1):
+    json.dump(r, open(f"{sys.argv[1]}/reply-{i}.json", "w"))
+EOF
+  (
+    python3 "$here/ci/fake-model.py" "$blocked_port" "$tmp/$1-fake" & fake=$!
+    python3 -c 'import time; time.sleep(1)'
+    HOME="$tmp/home" LOCAL_BASE_URL="http://127.0.0.1:$blocked_port/v1" LOCAL_API_KEY=none ./comide -p "make the file" --yes --loop "$2" --model local:stand-in --root "$tmp/$1" > "$tmp/$1.stdout" 2> "$tmp/$1.stderr"
+    cat "$tmp/$1.stdout" "$tmp/$1.stderr" > "$tmp/$1.out"
+    kill "$fake" 2> /dev/null || true
+  ) & blocked_pids="$blocked_pids $!"
+  blocked_port=$((blocked_port + 1))
+}
+blocks block-once written
+blocks block-once-tools tools
+blocks block-500-block written
+blocks block-on written
+blocks block-on-tools tools
+blocks block-policy written
+blocks other-400 written
+blocks block-stream written
+blocks block-stream-tools tools
+for pid in $blocked_pids; do wait "$pid"; done
+for name in block-once block-once-tools; do
+  has "$name: a blocked reply is said to be tried again" "the provider blocked the reply; trying again in [0-9]*s" "$tmp/$name.out"
+  same "$name: and the request goes on from the next reply" "hi" "$(cat "$tmp/$name/made.txt" 2>/dev/null)"
+  same "$name: to its answer" "Made it." "$(cat "$tmp/$name.stdout")"
+  same "$name: which is why it ended" "answer" "$(ended "$name")"
+done
+same "block-500-block: a second block ends the request, whatever came between" "3" "$(calls block-500-block)"
+has "block-500-block: with the failure between tried again as ever" "status 500.*trying again in" "$tmp/block-500-block.out"
+same "block-500-block: and it ended as blocked" "blocked" "$(ended block-500-block)"
+same "block-on: a blocked reply is tried again once" "2" "$(calls block-on)"
+same "block-on-tools: a blocked reply is tried again once" "2" "$(calls block-on-tools)"
+same "block-policy: a refusal for its content is not tried again" "1" "$(calls block-policy)"
+has "block-on: the reply is said to be blocked, in the provider's words" "the provider blocked the reply: .*Request blocked\." "$tmp/block-on.out"
+has "block-on-tools: the reply is said to be blocked, in the provider's words" "the provider blocked the reply: .*Request blocked\." "$tmp/block-on-tools.out"
+has "block-policy: the request is said to be blocked, in the provider's words" "the provider blocked the request: .*content_policy" "$tmp/block-policy.out"
+same "other-400: another 400 is not tried again, whatever status its text names" "1" "$(calls other-400)"
+has "other-400: and is said as ever" "the model could not be reached: .*no such parameter" "$tmp/other-400.out"
+same "other-400: and recorded as ever" "model_error" "$(ended other-400)"
+for name in block-stream block-stream-tools; do
+  same "$name: a block inside a stream is not tried again" "1" "$(calls "$name")"
+  has "$name: the reply is said to be blocked, in the provider's words" "the provider blocked the reply: .*Request blocked\." "$tmp/$name.out"
+done
+for name in block-on block-on-tools block-policy block-stream block-stream-tools; do
+  has "$name: with what can be tried" "lower --effort, or with another --model" "$tmp/$name.out"
+  if grep -q "could not be reached" "$tmp/$name.out"; then bad "$name: and not that the model could not be reached"; else say "ok: $name: and not that the model could not be reached"; fi
+  same "$name: the record says blocked" "blocked" "$(ended "$name")"
+done
+same "and what the provider said is not in the records" "" "$(grep -rlE "Request blocked|content_policy" "$tmp/home/.comide/sessions" 2>/dev/null)"
+
 say "== the conversation's tools, written as commands"
 # A tool beside a terminal command in one reply; a tool that is not one; then, in plan
 # mode, a terminal command and a tool that changes things, both held. A question is

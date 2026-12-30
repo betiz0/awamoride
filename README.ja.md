@@ -178,6 +178,7 @@ comide が `openspec` を呼ぶのは `OPENSPEC_TELEMETRY=0` を付けてで、�
 - `answer`: モデルが最後の答えを出した
 - `step_limit`: `--max-steps` の上限に達した
 - `model_error`: モデルに届かなかった（接続先が返した文面はここには残しません）
+- `blocked`: 接続先が応答か頼みごとを内容の検査でブロックした（文面を残さないのは同じ）
 - `interrupted`: あなたが止めた
 - `unreadable`: 読めない返答が続いた
 - `repeating`: モデルが同じ呼び出しを繰り返した

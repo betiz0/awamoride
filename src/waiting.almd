@@ -153,15 +153,16 @@ effect fn ask_once(opts: options.Options, scratch: String, messages: List[Value]
   await_reply(opts, c)
 }
 
-effect fn call_model(opts: options.Options, scratch: String, messages: List[Value], tries: Int) -> Result[Heard, String] =
+// `tries` and `was_blocked` are what came of this call so far: 0 and false to begin with.
+effect fn call_model(opts: options.Options, scratch: String, messages: List[Value], tries: Int, was_blocked: Bool) -> Result[Heard, String] =
   match ask_once(opts, scratch, messages) {
     ok(h) => ok(h),
-    err(e) => if tries + 1 < convo.MODEL_TRIES and convo.retryable(e) then {
+    err(e) => if convo.try_again(e, tries, was_blocked) then {
       // A little jitter, so parallel sessions hit by the same outage do not come back
       // in step.
       let wait = convo.retry_wait_ms(tries) + datetime.now_ms() % 1000
-      options.show(opts, ui.note_line(opts.ui, string.take(e, 120) + "; trying again in " + int.to_string(wait / 1000) + "s"))!
+      options.show(opts, ui.note_line(opts.ui, convo.again_line(e, wait)))!
       env.sleep_ms(wait)
-      call_model(opts, scratch, messages, tries + 1)
+      call_model(opts, scratch, messages, tries + 1, was_blocked or convo.reply_blocked(e))
     } else err(e),
   }

@@ -37,6 +37,7 @@ type Session = { messages: List[Value], cost: Float, allow_shell: Bool, steps: I
 let ENDED_ANSWER = "answer"             // the model gave its last answer
 let ENDED_STEP_LIMIT = "step_limit"     // --max-steps was reached
 let ENDED_MODEL_ERROR = "model_error"   // the model could not be reached
+let ENDED_BLOCKED = "blocked"           // the provider blocked the reply, or the request
 let ENDED_INTERRUPTED = "interrupted"   // the person stopped it
 let ENDED_UNREADABLE = "unreadable"     // reply after reply could not be read
 let ENDED_REPEATING = "repeating"       // the same calls kept coming back

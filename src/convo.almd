@@ -4,6 +4,7 @@
 
 import json
 import self.model
+import self.options
 import self.ui
 
 fn message(role: String, content: String) -> Value = value.object([("role", value.string(role)), ("content", value.string(content))])
@@ -79,6 +80,43 @@ fn retry_wait_ms(tries: Int) -> Int = {
 }
 
 let MODEL_TRIES = 7
+
+// The provider's check of what the model wrote stopped the reply. almai has no name for
+// it, so it comes as a plain 400. Seen 2026-12-29 and 12-30 (gpt-6.2-sol): the request
+// itself had passed, so the same one again can get a reply that passes too.
+fn reply_blocked(e: String) -> Bool = string.starts_with(e, "status 400") and string.contains(e, "Request blocked.")
+
+// Refused for its content, by almai's own class of that failure. It can be the request
+// that was refused, so sending it again is not expected to help.
+fn content_filtered(e: String) -> Bool = string.starts_with(e, "content filtered: ")
+
+// The same block, sent as an error inside a stream that had begun with a 200: almai has no
+// status for it and says 0. Said to be a block, and not sent again.
+fn blocked_in_stream(e: String) -> Bool = string.starts_with(e, "status 0: api error: ") and string.contains(e, "Request blocked.")
+
+// The provider was reached, and blocked the reply or the request.
+fn blocked(e: String) -> Bool = reply_blocked(e) or blocked_in_stream(e) or content_filtered(e)
+
+// Whether a failed call is made again. A blocked reply is, once in a call, whatever other
+// failures come between; `was_blocked` is whether that once is spent. Any other block and
+// any other 400 is not, whatever its text: `retryable` looks for a status anywhere in the
+// words, and a provider's own can name one ("upstream status 503").
+fn try_again(e: String, tries: Int, was_blocked: Bool) -> Bool =
+  tries + 1 < MODEL_TRIES and (if reply_blocked(e) then not was_blocked
+    else not blocked(e) and not string.starts_with(e, "status 400") and retryable(e))
+
+fn again_line(e: String, wait_ms: Int) -> String =
+  (if reply_blocked(e) then "the provider blocked the reply" else string.take(e, 120)) + "; trying again in " + int.to_string(wait_ms / 1000) + "s"
+
+// What is shown when a failed call ends the request. The second line is set under the
+// first, past the mark ui.result_line puts before it.
+fn failure_line(e: String) -> String =
+  if blocked(e) then "the provider blocked the " + (if content_filtered(e) then "request" else "reply") + ": " + string.take(e, 300)
+    + "\n    It may pass with a lower --effort, or with another --model (/model in a conversation)."
+  else "the model could not be reached: " + string.take(e, 300)
+
+// Why the request ended, for the record, when a failed call ended it.
+fn failure_ended(e: String) -> String = if blocked(e) then options.ENDED_BLOCKED else options.ENDED_MODEL_ERROR
 
 // ---- keeping it short ------------------------------------------------------------------
 
@@ -183,4 +221,43 @@ test "retries wait longer each time, up to a minute" {
   assert(retryable("status 529: {\"type\":\"overloaded_error\"}"))
   assert(not retryable("status 400: bad request"))
   assert(retryable("request timeout: idle_ms 120000 exceeded"))
+}
+
+test "a blocked reply is told from other failures, and tried again once" {
+  let reply = "status 400: {\"error\":{\"message\":\"Request blocked.\",\"type\":\"invalid_request_error\",\"code\":\"invalid_response\"}}"
+  let filtered = "content filtered: {\"error\":{\"code\":\"content_policy_violation\"}}"
+  let other = "status 400: no such parameter"
+  let busy = "status 429: rate limited"
+  assert_eq(list.map([reply, filtered, other, busy], reply_blocked), [true, false, false, false])
+  assert_eq(list.map([reply, filtered, other, busy], blocked), [true, true, false, false])
+  assert_eq(list.map([reply, filtered, other, busy], (e) => try_again(e, 0, false)), [true, false, false, true])
+  // The once is spent: other failures are still tried again, a second block is not.
+  assert_eq(list.map([reply, filtered, other, busy], (e) => try_again(e, 1, true)), [false, false, false, true])
+  // A status named in the provider's own words is not the status of the failure.
+  let in_stream = "status 0: api error: {\"message\":\"Request blocked.\",\"code\":\"invalid_response\"}"
+  let named = ["content filtered: refused by content_policy (upstream status 500)", "status 400: no such parameter (upstream status 503)", in_stream + " (upstream status 503)"]
+  assert_eq(list.map(named, (e) => try_again(e, 0, false)), [false, false, false])
+  assert_eq(list.map([in_stream, "status 0: api error: oops"], blocked), [true, false])
+  assert(not try_again(in_stream, 0, false))
+  // Words of both kinds: almai has classed it as refused for its content, and that decides.
+  let both = "content filtered: Request blocked. The output was flagged"
+  assert(not try_again(both, 0, false))
+  assert(string.starts_with(failure_line(both), "the provider blocked the request: "))
+  // A block after another failure still has its once.
+  assert(try_again(reply, 1, false))
+  assert(try_again(reply, MODEL_TRIES - 2, false))
+  assert(not try_again(reply, MODEL_TRIES - 1, false))
+  assert(not try_again(busy, MODEL_TRIES - 1, false))
+  assert_eq(again_line(reply, 5400), "the provider blocked the reply; trying again in 5s")
+  assert_eq(again_line(busy, 5400), "status 429: rate limited; trying again in 5s")
+}
+
+test "a failure that ends the request says whether the provider was reached" {
+  let advice = "\n    It may pass with a lower --effort, or with another --model (/model in a conversation)."
+  assert_eq(failure_line("status 400: Request blocked."), "the provider blocked the reply: status 400: Request blocked." + advice)
+  assert_eq(failure_line("content filtered: flagged"), "the provider blocked the request: content filtered: flagged" + advice)
+  assert_eq(failure_line("status 0: api error: Request blocked."), "the provider blocked the reply: status 0: api error: Request blocked." + advice)
+  assert_eq(failure_line("status 400: no such parameter"), "the model could not be reached: status 400: no such parameter")
+  assert_eq(list.map(["status 400: Request blocked.", "status 0: api error: Request blocked.", "content filtered: flagged", "status 400: no such parameter"], failure_ended),
+    [options.ENDED_BLOCKED, options.ENDED_BLOCKED, options.ENDED_BLOCKED, options.ENDED_MODEL_ERROR])
 }

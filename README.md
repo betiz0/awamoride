@@ -183,6 +183,7 @@ The record also says, as `ended`, why the last request sent to the model ended:
 - `answer`: the model gave its last answer
 - `step_limit`: the limit of `--max-steps` was reached
 - `model_error`: the model could not be reached (what the provider said is not kept there)
+- `blocked`: the provider blocked the reply, or the request, for its content (nor is it here)
 - `interrupted`: you stopped it
 - `unreadable`: reply after reply of the model could not be read
 - `repeating`: the model kept making the same calls
