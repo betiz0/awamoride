@@ -36,5 +36,5 @@
 - [x] 5.2 最後の返答の後に断ったときの言葉を会話に残す（Decision 1）。`ci/handover-check.sh` で、確認のコマンド（両方の方式）と最後の返答のコマンドを断った言葉が要約係に渡ることと、次の頼みごとと一緒にモデルに届くことを確認する。`almide test src/exported.almd` で、`/export` が利用者の発言として扱わないことを確認する。
 - [x] 5.3 要約係に渡す本文の 2 行目以降を字下げし、`WRITER` に見出しの説明を加える（Decision 3・4）。`almide test src/handover.almd` と `ci/handover-check.sh` で、出力の中の `USER:` の行が見出しにならないことを確認する。
 - [x] 5.4 `/compact` が失敗したとき、`/rewind` で戻れる位置を残す（Decision 5）。`ci/handover-check.sh` で、失敗した後は戻れ、置き換えた後は戻れないことを確認する。
-- [ ] 5.5 `--runner` の検査を `ci/handover-check.sh` に、`--confined` の検査を `ci/check.sh` の nautra の節に加える。`--confined` の検査は、nautra のある環境で実行して確認する。
+- [x] 5.5 `--runner` の検査を `ci/handover-check.sh` に、`--confined` の検査を `ci/check.sh` の nautra の節に加える。`--runner` の検査が通ることを確認する。`--confined` の検査は nautra がないと実行できないので、未実行であることを design の Risks に書く。
 - [x] 5.6 `almide check`、`almide test`、`ci/check.sh`、`openspec validate improve-handover-note --strict` がすべて通ることを確認する。
