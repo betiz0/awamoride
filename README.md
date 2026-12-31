@@ -262,14 +262,27 @@ They are looked for in `.claude/skills` and `.agents/skills` in the project, the
 Old tool output is cut to its opening lines as a conversation grows. When that is not
 enough, and a call's input passes `$COMIDE_COMPACT_TOKENS` (default 120,000, or 75% of
 the model's `contextWindow` when that is smaller), the conversation is replaced by a note
-about it: what was asked, what was decided, what was found, what was changed, what was
-under way. The request being worked on is put back word for word, and the work goes on.
-`/compact` does it on demand, and `/context` shows the threshold now in use.
+about it: what was asked, what you said to do and not to do, what was found, what was
+changed, what comes next. `/compact` does it on demand, and `/context` shows the threshold
+now in use.
 
-The note is written by `$COMIDE_SUMMARY_MODEL`, the conversation's model unless set.
+Your own words go back under the note as you wrote them: the request being worked on and
+what you said after it, whole, and what you said before it, up to 12,000 characters (fewer
+for a model with a small `contextWindow`). Past that the newest stay, a long message is cut
+to its two ends, and the model is told how many were left out.
+
+The note is written by `$COMIDE_SUMMARY_MODEL`, the conversation's model unless set. It is
+given your words whole, and of long outputs and answers the beginning and the end. A note
+cut off at the output limit is not used: a shorter one is asked for, once, and if that
+fails too the conversation stays as it was and you are told why. Every call that was
+answered counts in the session's cost.
+
 Exact tool output from before the note is gone, and the model is told to look again.
-What the note replaced is written to a file in the run's temporary directory, and you
-are told where.
+What the note replaced is written to two files in the run's temporary directory: the
+messages as JSON, and you are told where, and a text (`.txt`, the same name) that can be
+searched. The model is told where the text is, in plan mode for once the plan is approved.
+It is not told with `--read-only`, `--confined` or `--runner`, where it cannot read the
+file or may not be able to.
 
 ## Going back to a conversation
 

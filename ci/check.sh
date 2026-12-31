@@ -1270,6 +1270,10 @@ say "== the tools a conversation has: the few, the ones enabled, and the ones re
 ci/tools-check.sh > "$tmp/tools.out" 2>&1 || fails=$((fails + 1))
 cat "$tmp/tools.out"
 
+say "== the hand-over note: whose words are whose, a note cut off, and what goes back under it"
+ci/handover-check.sh > "$tmp/handover.out" 2>&1 || fails=$((fails + 1))
+cat "$tmp/handover.out"
+
 say "== without a task, nothing is started"
 ./comide errand > /dev/null 2>&1
 same "exit 2" "2" "$?"

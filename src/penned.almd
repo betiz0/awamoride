@@ -153,12 +153,12 @@ effect fn close(setup: toolkit.Setup) -> Unit =
 
 // What the person said while comide worked (waiting.almd), put at the end of what the
 // model is about to read: under the last results, which are a "user" message too.
-fn with_told(messages: List[Value], said_: String) -> List[Value] =
-  if said_ == "" then messages
+fn with_told(messages: List[Value], said_: List[String]) -> List[Value] =
+  if list.is_empty(said_) then messages
   else match list.last(messages) {
     some(m) => if (value.get_string(m, "role") ?? "") == "user"
-      then list.take(messages, list.len(messages) - 1) + [exchange.message("user", (value.get_string(m, "content") ?? "") + "\n\n" + said_)]
-      else messages + [exchange.message("user", said_)],
+      then list.take(messages, list.len(messages) - 1) + [exchange.with_told(m, said_)]
+      else messages + [exchange.shown(exchange.told_text(said_), said_)],
     none => messages,
   }
 
@@ -364,8 +364,8 @@ effect fn local_call(opts: options.Options, sh: shell.Shell, a: Value) -> (shell
   }
 }
 
-// What the orders of one reply came to.
-type Ran ={ sh: shell.Shell, allow: Bool, seen: String, spent: Float, work: watch.Work, sigs: List[String] }
+// What the orders of one reply came to; `said` is what the person said where they declined one.
+type Ran ={ sh: shell.Shell, allow: Bool, seen: String, spent: Float, work: watch.Work, sigs: List[String], said: List[String] }
 
 // The orders of one reply, in order. A command the person or the settings stop is not
 // run, and the orders after it in the same reply are not run either: they were written
@@ -378,6 +378,7 @@ effect fn run_orders(opts: options.Options, setup: toolkit.Setup, sh0: shell.She
   var spent = 0.0
   var parts: List[String] = []
   var sigs: List[String] = []
+  var words: List[String] = []
   var stopped = false
   for o in orders {
     // Stopped to say something else (waiting.almd): what is left of the reply is not run.
@@ -391,6 +392,7 @@ effect fn run_orders(opts: options.Options, setup: toolkit.Setup, sh0: shell.She
         allow = ran.allow
         work = ran.work
         spent = spent + ran.spent
+        words = words + ran.said
         list.push(parts, said.shown(o) + "\n" + (value.get_string(list.last(ran.results) ?? value.object([]), "content") ?? ""))
       }
     } else {
@@ -408,6 +410,7 @@ effect fn run_orders(opts: options.Options, setup: toolkit.Setup, sh0: shell.She
         let why = if refused != "" then refused else declined(p.said)
         options.show(opts, ui.result_line(opts.ui, "not run", true))!
         list.push(parts, said.shown(o) + "\n" + why)
+        if refused == "" and p.said != "" then list.push(words, p.said)
         stopped = true
       } else {
         let (next_sh, ran_text) = watched_call(opts, setup, sh, said.arguments(o))!
@@ -432,7 +435,7 @@ effect fn run_orders(opts: options.Options, setup: toolkit.Setup, sh0: shell.She
       }
     }
   }
-  Ran { sh: sh, allow: allow, seen: if list.is_empty(parts) then charge.NOTHING_NOTE else list.join(parts, "\n\n"), spent: spent, work: work, sigs: sigs }
+  Ran { sh: sh, allow: allow, seen: if list.is_empty(parts) then charge.NOTHING_NOTE else list.join(parts, "\n\n"), spent: spent, work: work, sigs: sigs, said: words }
 }
 
 // An empty answer is "(done)" only where something was run. Where nothing was, there is
@@ -479,7 +482,9 @@ test "a reply that holds nothing is not an answer, unless the answer was given b
   assert_eq(or_empty(err("x"), true), err("x"))
 }
 
-effect fn turn(opts: options.Options, setup0: toolkit.Setup, s: options.Session, user: String) -> options.Session = {
+// `typed` is what the person typed for this request, `user` the request made of it, as in
+// turn.turn.
+effect fn turn(opts: options.Options, setup0: toolkit.Setup, s: options.Session, user: String, typed: String) -> options.Session = {
   // Plan mode is the session's, and can be switched while it runs; --read-only is the run's.
   let setup = if s.plan then { ...setup0, frozen: "plan" } else if opts.read_only then { ...setup0, frozen: "look" } else setup0
   let before = turn.hooked(opts, setup, "UserPromptSubmit", "", value.null(), "", user)!
@@ -488,9 +493,9 @@ effect fn turn(opts: options.Options, setup0: toolkit.Setup, s: options.Session,
     s
   } else {
     let u = opts.ui
-    var messages = s.messages + [exchange.message("user", request(s.messages, user)
+    var messages = s.messages + [exchange.asked(request(s.messages, user)
       + (if before.printed == "" then "" else "\n\n[Added by a hook]\n" + before.printed)
-      + (if s.plan then "\n\n" + turn.PLAN_NOTE else ""))]
+      + (if s.plan then "\n\n" + turn.PLAN_NOTE else ""), typed)]
     var sh = terminal(setup)!
     var allow = s.allow_shell
     var cost = 0.0
@@ -550,9 +555,11 @@ effect fn turn(opts: options.Options, setup0: toolkit.Setup, s: options.Session,
         }
         let history = handover.has_history(messages)
         if turn.needs_note(messages, [], too_long, last_in, defined, windowed, history) then {
-          match handover.written(read, opts.model, opts.effort, setup.scratch, messages, user, aim) {
+          match handover.written(read, opts.model, opts.effort, setup.scratch, messages, user, aim,
+            handover.reach_of(setup.door_url, setup.runner, opts.read_only, s.plan)) {
             err(e) => {
-              options.show(opts, "\n" + ui.note_line(u, "the conversation is long, and a note could not be written in its place: " + string.take(e, 200)))!
+              options.show(opts, "\n" + ui.note_line(u, "the conversation is long, and a note could not be written in its place: " + string.take(e.why, 200)))!
+              cost = cost + e.cost_usd
               last_in = 0
             },
             ok(n) => {
@@ -614,7 +621,7 @@ effect fn turn(opts: options.Options, setup0: toolkit.Setup, s: options.Session,
                 },
                 Again(note) => {
                   options.show(opts, "\n  " + ui.yellow(u, "the model's reply could not be read; asking again (" + reason + ")"))!
-                  list.push(messages, exchange.message("user", note))
+                  list.push(messages, exchange.shown(note, []))
                 },
               }
             },
@@ -655,7 +662,7 @@ effect fn turn(opts: options.Options, setup0: toolkit.Setup, s: options.Session,
               // The person stopped a command to say something else at once: the request
               // ends here, with what was run on record, and what they typed is the next one.
               if waiting.stopping(opts)! then {
-                list.push(messages, exchange.message("user", ran.seen + "\n\n[The user stopped the request here to say something else.]"))
+                list.push(messages, exchange.shown(ran.seen + "\n\n[The user stopped the request here to say something else.]", ran.said))
                 ended = options.ENDED_INTERRUPTED
                 done = true
               } else match next {
@@ -672,22 +679,22 @@ effect fn turn(opts: options.Options, setup0: toolkit.Setup, s: options.Session,
                   } else if watch.repeating(sigs) then {
                     if loop_warned then {
                       options.show(opts, "\n" + ui.note_line(u, "stopped: the same calls kept coming back; say how to continue"))!
-                      list.push(messages, exchange.message("user", ran.seen))
+                      list.push(messages, exchange.shown(ran.seen, ran.said))
                       ended = options.ENDED_REPEATING
                       done = true
                     } else {
                       options.show(opts, "\n" + ui.note_line(u, "the same calls three times over; comide asks the model to step back"))!
-                      list.push(messages, exchange.message("user", ran.seen + "\n\n" + watch.LOOP_NOTE))
+                      list.push(messages, exchange.shown(ran.seen + "\n\n" + watch.LOOP_NOTE, ran.said))
                       loop_warned = true
                       sigs = []
                     }
-                  } else list.push(messages, exchange.message("user", ran.seen))
+                  } else list.push(messages, exchange.shown(ran.seen, ran.said))
                   asked = false
                   first_said = ""
                   first_shown = ""
                 },
                 AskSure => {
-                  list.push(messages, exchange.message("user", if lost then NOTHING_RUN_NOTE else ran.seen + "\n\n" + charge.SURE_NOTE))
+                  list.push(messages, exchange.shown(if lost then NOTHING_RUN_NOTE else ran.seen + "\n\n" + charge.SURE_NOTE, ran.said))
                   asked = true
                   asked_lost = lost
                   first_said = w.analysis
@@ -748,7 +755,7 @@ effect fn turn(opts: options.Options, setup0: toolkit.Setup, s: options.Session,
                     first_shown = ""
                     if opts.live and string.trim(w.analysis) != "" and (not responses or shown == "") then
                       println("\n" + convo.answer_lines(u, string.trim(w.analysis), true))
-                    list.push(messages, exchange.message("user", (if had_orders then ran.seen + "\n\n" else "") + go_on))
+                    list.push(messages, exchange.shown((if had_orders then ran.seen + "\n\n" else "") + go_on, ran.said))
                     asked = false
                     acted = true
                   }
@@ -781,6 +788,19 @@ test "a request in which nothing was run says so, and one that ran something doe
 test "the first request is the task, and what follows is said as it was" {
   assert_eq(request([exchange.message("system", "s")], "fix it"), "Task Description:\nfix it")
   assert_eq(request([exchange.message("system", "s"), exchange.message("user", "Task Description:\nfix it")], "now the tests"), "now the tests")
+}
+
+test "what is said while comide works joins the last results, and is marked as the person's" {
+  let results = [exchange.message("system", "s"), exchange.shown("$ make\nok", [])]
+  let out = with_told(results, ["leave the tests alone"])
+  assert_eq(list.len(out), 2)
+  assert_eq(option.flat_map(list.last(out), exchange.origin_of), some(exchange.Origin { by: exchange.BY_COMIDE, said: ["leave the tests alone"], at: none, dropped: 0 }))
+  let after_reply = with_told([exchange.message("assistant", "a")], ["wait"])
+  assert_eq(option.flat_map(list.last(after_reply), exchange.origin_of), some(exchange.Origin { by: exchange.BY_COMIDE, said: ["wait"], at: none, dropped: 0 }))
+  assert_eq(with_told(results, []), results)
+  // Said before the first call, it joins the request, whose own words are the line typed.
+  let asked_ = exchange.asked(request([exchange.message("system", "s")], "fix it") + "\n\n[Added by a hook]\nbe careful", "fix it")
+  assert_eq(option.flat_map(list.last(with_told([asked_], ["quickly"])), exchange.origin_of), some(exchange.Origin { by: exchange.BY_PERSON, said: ["fix it", "quickly"], at: none, dropped: 0 }))
 }
 
 test "a declined command says so, with what the person said" {

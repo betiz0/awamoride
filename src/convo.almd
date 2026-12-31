@@ -170,7 +170,7 @@ fn compacted(messages: List[Value]) -> List[Value] = {
 // An old tool result cut to its opening, or none when it is short already.
 fn shortened(m: Value) -> Value? = {
   let c = content_of(m)
-  if string.len(c) > OLD_RESULT_CHARS + string.len(SHORTENED) then some(tool_message(value.get_string(m, "tool_call_id") ?? "", string.take(c, OLD_RESULT_CHARS) + SHORTENED))
+  if string.len(c) > OLD_RESULT_CHARS + string.len(SHORTENED) then some(exchange.same_origin(tool_message(value.get_string(m, "tool_call_id") ?? "", string.take(c, OLD_RESULT_CHARS) + SHORTENED), m))
   else none
 }
 
@@ -202,6 +202,13 @@ test "a long conversation keeps its recent tool results whole and shortens the o
   assert_eq(value.get_string(list.get(out, 2) ?? message("", ""), "tool_call_id"), some("c0"))
   // A short conversation is sent as it is.
   assert_eq(compacted([message("user", "hi")]), [message("user", "hi")])
+}
+
+test "a result cut short keeps the person's words it was marked with" {
+  let big = exchange.tool_result("c0", string.repeat("x", 30000), ["use make"])
+  let short = shortened(big) ?? message("", "")
+  assert(string.len(content_of(short)) < 1000)
+  assert_eq(exchange.origin_of(short), exchange.origin_of(big))
 }
 
 test "old results are cut in one go, and not again until the conversation grows back" {

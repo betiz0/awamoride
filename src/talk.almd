@@ -54,7 +54,7 @@ effect fn once(n: Int, spec: String, messages: List[Value], tools: List[Value], 
 type Written = { reply: exchange.Reply, said: Result[said.Said, String] }
 
 effect fn stand_in(dir: String, n: Int, model: String, messages: List[Value], tools: List[Value], max_tokens: Int) -> Result[exchange.Reply, String] = {
-  fs.write_text(dir + "/request-" + int.to_string(n) + ".json", json.stringify(exchange.request(model, messages, tools, max_tokens, EFFORT)))!
+  fs.write_text(dir + "/request-" + int.to_string(n) + ".json", json.stringify(exchange.request(model, exchange.unmarked(messages), tools, max_tokens, EFFORT)))!
   match fs.read_text(dir + "/reply-" + int.to_string(n) + ".json") {
     ok(text) => exchange.written_reply(text),
     err(_) => err("the stand-in has no reply-" + int.to_string(n) + ".json"),
@@ -82,7 +82,7 @@ effect fn ask(n: Int, model: String, messages: List[Value], tools: List[Value], 
 // ── The written loop's one-parse boundary (C-1) ──
 
 effect fn stand_in_written(dir: String, n: Int, spec: String, messages: List[Value], tools: List[Value], max_tokens: Int) -> Result[Written, String] = {
-  fs.write_text(dir + "/request-" + int.to_string(n) + ".json", json.stringify(exchange.request(spec, messages, tools, max_tokens, EFFORT)))!
+  fs.write_text(dir + "/request-" + int.to_string(n) + ".json", json.stringify(exchange.request(spec, exchange.unmarked(messages), tools, max_tokens, EFFORT)))!
   match fs.read_text(dir + "/reply-" + int.to_string(n) + ".json") {
     err(_) => err("the stand-in has no reply-" + int.to_string(n) + ".json"),
     ok(text) => match exchange.written_reply(text) {

@@ -96,16 +96,17 @@ effect fn settled(opts: options.Options) -> Unit =
 // What the waiting line says beside `stop`, its own hint, in parts (ui.almd).
 effect fn hint(opts: options.Options, stop: String) -> ui.Beside = aside.hint(opts.aside, stop)!
 
-// What was handed over, taken: said to the model as this, and not again.
-effect fn told(opts: options.Options) -> String =
-  if opts.aside == "" then ""
+// What was handed over, taken, a line each: said to the model (exchange.told_text), and
+// not again.
+effect fn told(opts: options.Options) -> List[String] =
+  if opts.aside == "" then []
   else {
     let lines = aside.told(opts.aside)!
-    if list.is_empty(lines) then ""
+    if list.is_empty(lines) then []
     else {
       aside.lines_out(aside.told_file(opts.aside), [])!
       options.show(opts, "\n" + ui.note_line(opts.ui, "told comide: " + list.join(lines, " / ")))!
-      "[While you were working, the user said this. It comes from the user, like the task: take it into account from here on.]\n" + list.join(lines, "\n")
+      lines
     }
   }
 

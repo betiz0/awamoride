@@ -10,7 +10,9 @@ chunk at a time. A reply with "status" other than 200 answers with that status, 
 "body" (by default an error quoting the Authorization header it received, or the text in
 "error"). One with "stream_error" is an error of that text inside a stream begun with a
 200; one with "delay" is sent that many seconds late, and one with "chunk_delay" waits that
-many seconds before each chunk.
+many seconds before each chunk. On `/chat/completions`, "finish" is why the reply ended (by
+default "stop", or "tool_calls"), and "usage" is laid over the usage reported: "prompt_tokens"
+is the size of the conversation, "cost" what the call cost in USD.
 """
 import http.server
 import json
@@ -87,8 +89,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             for i, call in enumerate(calls):
                 send({"choices": [{"delta": {"tool_calls": [{"index": i, "id": f"call-{count}-{i}", "type": "function",
                                                             "function": {"name": call["name"], "arguments": json.dumps(call.get("arguments", {}))}}]}}]})
-            send({"choices": [{"delta": {}, "finish_reason": "tool_calls" if calls else "stop"}],
-                  "usage": {"prompt_tokens": 1000, "completion_tokens": 100}})
+            send({"choices": [{"delta": {}, "finish_reason": reply.get("finish", "tool_calls" if calls else "stop")}],
+                  "usage": dict({"prompt_tokens": 1000, "completion_tokens": 100}, **reply.get("usage", {}))})
         self.wfile.write(b"data: [DONE]\n\n")
 
     def log_message(self, *args):

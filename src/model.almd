@@ -16,6 +16,7 @@ import almai.live as live
 import almai.core as core
 import env
 import self.direct as direct
+import self.exchange as exchange
 import self.registry as registry
 
 // `arguments` is the JSON text the model wrote, parsed only when the tool runs, so a
@@ -169,6 +170,8 @@ effect fn effort_or_default(model: String, asked: String) -> String =
 // Failures go back as almai.core's words for them ("status 429: ...", "transport: ..."),
 // which the loop's retry reads.
 // `effort` is sent as it is given, "" sending none on the legacy path.
+// Every request goes out through start_for or start_from, and neither sends `origin`
+// (exchange.almd).
 // The shared dispatch after the actual legacy/defined choice: `session` and
 // `legacy_effort` let an errand keep the old non-persistent, effort-free legacy request
 // without guessing the route from the model's name (C-16, Decision 1, 5).
@@ -178,12 +181,12 @@ effect fn start_for(lim: live.Limits, model: String, messages: List[Value], tool
     err(e) => err(e),
     ok(some(d)) => {
       let level = registry.level_for(d, effort)
-      match direct.start_request(d, messages, tools, max_tokens, level, lim, step, oversize) {
+      match direct.start_request(d, exchange.unmarked(messages), tools, max_tokens, level, lim, step, oversize) {
         ok(c) => ok(Call { route: Defined(c), effort: level, secrets: c.secrets }),
         err(e) => err(e),
       }
     },
-    ok(none) => match live.start(live.Request { model: model, messages: messages, tools: tools,
+    ok(none) => match live.start(live.Request { model: model, messages: exchange.unmarked(messages), tools: tools,
       max_tokens: max_tokens, effort: legacy_effort, session: session }, lim) {
       ok(p) => ok(Call { route: Legacy(p), effort: legacy_effort, secrets: [] }),
       err(e) => err(core.error_text(e)),
@@ -198,12 +201,12 @@ effect fn start_from(read: registry.Read, lim: live.Limits, model: String, messa
     err(e) => err(e),
     ok(some(d)) => {
       let level = registry.level_for(d, effort)
-      match direct.start_request(d, messages, tools, max_tokens, level, lim, step, false) {
+      match direct.start_request(d, exchange.unmarked(messages), tools, max_tokens, level, lim, step, false) {
         ok(c) => ok(Call { route: Defined(c), effort: level, secrets: c.secrets }),
         err(e) => err(e),
       }
     },
-    ok(none) => match live.start(live.Request { model: model, messages: messages, tools: tools,
+    ok(none) => match live.start(live.Request { model: model, messages: exchange.unmarked(messages), tools: tools,
       max_tokens: max_tokens, effort: effort, session: scratch + "/claude-session.json" }, lim) {
       ok(p) => ok(Call { route: Legacy(p), effort: effort, secrets: [] }),
       err(e) => err(core.error_text(e)),
