@@ -523,10 +523,19 @@ with `--trust-project`, and only while the file stays exactly as it was then.
 `tools` names the [tools](#tools) to add, and the names of all your files are taken
 together. A project's `tools` is never used, trusted or not, and comide says so.
 
-Nor can a project say where your settings are: `COMIDE_SETTINGS` and `XDG_CONFIG_HOME` in
-the `.env` of the project or of the working directory are not used, in a conversation or
-an errand, and comide names the one it left out. If you kept one there, set it in the
-environment comide is started from, or in `~/.config/golemide/.env`.
+Nor can a project say where your settings are or what runs on your machine. In the `.env`
+of the project or of the working directory, these are not used, in a conversation or an
+errand, and comide names the ones it left out:
+
+- where your settings are: `COMIDE_SETTINGS`, `XDG_CONFIG_HOME`, `HOME`
+- the programs comide runs: `COMIDE_RUNNER`, `COMIDE_GOLEMIDE`, `COMIDE_BIN`, `COMIDE_HOME`,
+  `COMIDE_SHELL`, `COMIDE_PASTE_IMAGE`, `NAUTRA`, `PATH`
+- what those programs load: such as `BASH_ENV`, `LD_PRELOAD`, `NODE_OPTIONS`, `OPENSSL_CONF`
+  and every `GIT_*` (the whole list is in `src/envfile.almd`)
+
+If you kept one there, set it in the environment comide is started from, or in
+`~/.config/golemide/.env`. This is not a wall around a project you do not trust: its `.env`
+can still set the rest, such as the address of a model.
 
 A rule on `read` speaks for every tool that reads (`read`, `outline`, `search`,
 `tree`), and a rule on `edit` for both tools that write a file. Paths are compared as

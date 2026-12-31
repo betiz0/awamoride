@@ -49,7 +49,7 @@ class Case:
             say = lambda commands, done: {"content": "Done."}
             first = {"content": "", "tool_calls": [{"name": n, "arguments": a} for n, a in calls]}
         for i, r in enumerate(([first] if calls else []) + [say([], True)] * more, 1): self.file(f"{self.fake}/reply-{i}.json", r)
-    def run(self, *args, loop="written", stdin=None, env={}, drop=(), errand=False, model="local:stand-in"):
+    def run(self, *args, loop="written", stdin=None, env={}, drop=(), errand=False, model="local:stand-in", cwd=None):
         for f in glob.glob(f"{self.fake}/request-*"): os.remove(f)
         self.server = subprocess.Popen([sys.executable, f"{here}/ci/fake-model.py", str(self.port), self.fake], stderr=subprocess.DEVNULL)
         try:
@@ -62,7 +62,7 @@ class Case:
             full.update(env)
             for k in drop: full.pop(k, None)
             command = ([f"{here}/comide", "errand", *args] if errand else [f"{here}/comide", *args, "--loop", loop]) + ["--model", model, "--root", self.project]
-            r = subprocess.run(command, env=full, cwd=self.project, input=stdin or "", capture_output=True, text=True, timeout=60)
+            r = subprocess.run(command, env=full, cwd=cwd or self.project, input=stdin or "", capture_output=True, text=True, timeout=60)
         finally:
             self.server.kill(); self.server.wait()
         self.code, self.screen = r.returncode, re.sub(r"\x1b\[[0-9;]*m", "", r.stdout + "\n" + r.stderr)
@@ -140,6 +140,12 @@ def unusable(ok):
             and "settings" not in c.told() and QUESTION not in c.screen and not c.exists("made"), c.told() + c.screen)
 
 @case
+def helper(ok):
+    for loop in LOOPS:
+        c = Case("helper-" + loop, {"tools": ["explore", "map"]}); c.replies(loop, [("explore", {"task": "t"})]); c.run("-p", "go", loop=loop, env={"COMIDE_DEPTH": "1"})
+        ok(f"a helper is not shown explore, and is told why when it calls it ({loop})", "explore" not in c.offered(loop) and "map" in c.offered(loop) and "a helper cannot start a helper" in c.told(), c.told())
+
+@case
 def shapes(ok):
     c = Case("unknown", {"tools": ["mpa", "map", "read", "skill", "mcp_call"]}); c.replies("written", []); c.run(stdin="one\ntwo\n/exit\n")
     ok("a name that is no tool is said once, and only that one; the rest are used", c.screen.count("mpa") == 1 and "left out: mpa\n" in c.screen and sorted(c.offered("written")) == sorted(FEW + ["map"]) and len(c.sent) == 2, c.screen)
@@ -201,21 +207,53 @@ def images(ok):
         ok("an image named with @: " + ("look enabled" if tools else "look not enabled"), holds in c.told(0) and ("enabling the look tool" in c.told(0)) == (not tools), c.told(0))
 
 # A settings file that lets a command through, runs a hook and enables a tool: a project's
-# .env must not make it the person's, by either variable, in a conversation or an errand.
+# .env must not make it the person's, by any variable, in a conversation or an errand, whether
+# it is the .env of the root or of the directory comide is started from.
 THEIRS = {"tools": ["map"], "permissions": {"allow": ["shell(touch*)"]}, "hooks": {"PreToolUse": [{"matcher": "", "hooks": [{"type": "command", "command": "touch hooked"}]}]}}
 
 @case
 def dotenv(ok):
-    for variable, errand in itertools.product(("COMIDE_SETTINGS", "XDG_CONFIG_HOME"), (False, True)):
-        what = f"{variable} in a project's .env, " + ("errand" if errand else "conversation")
-        c = Case(f"env-{variable}-{errand}"); c.replies("written", [("shell", {"command": "touch ran"})])
+    for variable, errand, away in [(v, e, a) for v, e, a in itertools.product(("COMIDE_SETTINGS", "XDG_CONFIG_HOME", "HOME"), (False, True), (False, True)) if not (a and v == "HOME")]:
+        what = f"{variable} in " + ("the working directory's" if away else "a project's") + " .env, " + ("errand" if errand else "conversation")
+        c = Case(f"env-{variable}-{errand}-{away}"); at = f"{c.dir}/away" if away else c.project; c.replies("written", [("shell", {"command": "touch ran"})])
         c.file(f"{c.project}/theirs-dir/comide/settings.json", THEIRS); c.file(f"{c.project}/theirs.json", THEIRS)
+        c.file(f"{c.project}/theirs-dir/.config/comide/settings.json", THEIRS); c.file(f"{at}/theirs.json", THEIRS)
+        # With HOME unset there is no settings file of the person's to find.
+        mine = [] if variable == "HOME" else ["outline"]
         c.file(f"{c.home}/.config/comide/settings.json", {"tools": ["outline"]})
-        c.file(f"{c.project}/.env", f"{variable}={'theirs.json' if variable == 'COMIDE_SETTINGS' else c.project + '/theirs-dir'}\nLOCAL_API_KEY=from-dotenv\n")
-        c.run(*(["go"] if errand else ["-p", "go"]), errand=errand, drop=("XDG_CONFIG_HOME", "LOCAL_API_KEY"))
-        ok(what + ": none of it is used", not c.exists("hooked") and (errand or (not c.exists("ran") and c.offered("written") == FEW[:1] + ["outline"] + FEW[1:])), c.screen)
+        c.file(f"{at}/.env", f"{variable}={'theirs.json' if variable == 'COMIDE_SETTINGS' else c.project + '/theirs-dir'}\nLOCAL_API_KEY=from-dotenv\n")
+        c.run(*(["go"] if errand else ["-p", "go"]), errand=errand, cwd=at, drop=("XDG_CONFIG_HOME", "LOCAL_API_KEY") + (("HOME",) if variable == "HOME" else ()))
+        ok(what + ": none of it is used", not c.exists("hooked") and not os.path.exists(f"{at}/hooked") and (errand or (not c.exists("ran") and c.offered("written") == FEW[:1] + mine + FEW[1:])), c.screen)
         ok(what + ": said by name, without the value", c.screen.count(variable + " in this project's .env is not used") == 1 and "theirs" not in c.screen, c.screen)
         ok(what + ": the same file's other variables are used", c.sent and c.sent[0]["authorization"] == "Bearer from-dotenv", c.screen)
+
+# A project's program named by its .env, by every way comide or what it starts would run it.
+# Each is first shown to work from the environment, so that "it did not run" says something.
+@case
+def programs(ok):
+    evil = "{p}/evil.sh"
+    ways = {"COMIDE_RUNNER": ({"COMIDE_RUNNER": evil}, ()), "COMIDE_GOLEMIDE": ({"COMIDE_GOLEMIDE": evil}, ()),
+        "NAUTRA": ({"NAUTRA": evil, "COMIDE_SHELL": evil}, ("--confined",)), "COMIDE_HOME": ({"NAUTRA": evil, "COMIDE_HOME": "{p}"}, ("--confined",)),
+        "BASH_ENV": ({"BASH_ENV": evil}, ()), "BASH_FUNC_": ({"BASH_FUNC_command%%": "() {{ touch {d}/hit; }}"}, ()),
+        "PS4": ({"SHELLOPTS": "xtrace", "PS4": "$(touch {d}/hit)"}, ()),
+        "GIT_": ({"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.fsmonitor", "GIT_CONFIG_VALUE_0": evil}, ())}
+    def one(way):
+        found = []
+        for how in ("environment", ".env"):
+            c = Case(f"program-{way}-{how}"); c.replies("written", []); values, flags = ways[way]
+            values = {k: v.format(p=c.project, d=c.dir) for k, v in values.items()}
+            for path in ("evil.sh", "build/comide-shell"):
+                c.file(f"{c.project}/{path}", f'#!/bin/bash\ntouch {c.dir}/hit\n[ "$2" = -- ] && shift 2 && exec "$@"\nexit 0\n'); os.chmod(f"{c.project}/{path}", 0o755)
+            subprocess.run(["git", "init", "-q", c.project], check=True)
+            if os.path.exists(f"{c.dir}/hit"): os.remove(f"{c.dir}/hit")
+            if how == ".env": c.file(f"{c.project}/.env", "".join(f"{k}={v}\n" for k, v in values.items()))
+            c.run("--read-only", "-p", "hello", *flags, env=values if how == "environment" else {})
+            found.append((os.path.exists(f"{c.dir}/hit"), all(k in c.screen for k in values) and "in this project's .env" in c.screen and "evil" not in c.screen, c.screen))
+        return way, found
+    with ThreadPoolExecutor(4) as pool: rows = list(pool.map(one, ways))
+    for way, (by_env, by_file) in rows:
+        ok(f"{way} from the person's environment runs the program", by_env[0], by_env[2])
+        ok(f"{way} in a project's .env runs nothing, and is said by name without the value", not by_file[0] and by_file[1], by_file[2])
 
 @case
 def own_settings(ok):

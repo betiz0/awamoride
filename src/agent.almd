@@ -310,7 +310,7 @@ effect fn chat(opts0: options.Options) -> Result[Int, String] = {
   let offer = tools.offer(wanted, tools.Here { skills: not list.is_empty(known), servers: not list.is_empty(servers),
     search: list.contains(wanted, "web_search") and web.search_answers(setup1.searx)!,
     almide: (list.contains(wanted, "cell") or list.contains(wanted, "reference")) and not list.is_empty(reference.installed()!),
-    confined: option.is_some(door) })
+    confined: option.is_some(door), helper: setup1.depth > 0 })
   let setup = { ...setup1, offered: offer.names, unusable: offer.unusable }
   if not list.is_empty(offer.unknown) then
     options.show(opts0, ui.note_line(opts0.ui, "\"tools\" in your settings names what is no tool here, and it is left out: " + list.join(offer.unknown, ", ")))!
@@ -1319,6 +1319,12 @@ test "the tools loop speaks of each web tool only when it is here" {
   let fetching = system_prompt("/p", tools.ALWAYS + ["web_fetch"])
   assert(string.contains(fetching, "\n- For what the project cannot tell you") and string.contains(fetching, "web_fetch") and not string.contains(fetching, "web_search"))
   assert(string.contains(system_prompt("/p", tools.ALWAYS + ["web_search", "web_fetch"]), "use web_search and then web_fetch the page that answers. Say which page"))
+}
+
+test "--help names every tool that can be enabled" {
+  let said = match string.split_once(CHAT_USAGE, "names them: ") { some((_, rest)) => (match string.split_once(rest, ".") { some((names, _)) => names, none => "" }), none => "" }
+  let named = list.map(string.split(string.replace(said, "\n", " "), ","), (n) => string.trim(n))
+  assert_eq(named, tools.CHOSEN)
 }
 
 test "an option's value is its value, even when it looks like an option" {

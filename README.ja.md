@@ -499,10 +499,19 @@ nautra か端末のプログラム（`build/comide-shell`。`nautra/build.sh` �
 `tools` には、加える[ツール](#ツール)の名前を書きます。あなたの複数のファイルに書いた名前は、
 合わせて使います。プロジェクトの `tools` は、信頼していても使わず、使わないことを表示します。
 
-あなたの設定の場所も、プロジェクトには決めさせません。プロジェクトと作業ディレクトリの
-`.env` にある `COMIDE_SETTINGS` と `XDG_CONFIG_HOME` は、会話でもおつかいでも使わず、使わなかった
-変数の名前を表示します。そこに書いていた場合は、comide を起動する側の環境変数か
-`~/.config/golemide/.env` に移してください。
+あなたの設定の場所も、あなたのマシンで動かすプログラムも、プロジェクトには決めさせません。
+プロジェクトと作業ディレクトリの `.env` にある次の変数は、会話でもおつかいでも使わず、
+使わなかった変数の名前を表示します。
+
+- 設定の場所: `COMIDE_SETTINGS`、`XDG_CONFIG_HOME`、`HOME`
+- comide が動かすプログラム: `COMIDE_RUNNER`、`COMIDE_GOLEMIDE`、`COMIDE_BIN`、`COMIDE_HOME`、
+  `COMIDE_SHELL`、`COMIDE_PASTE_IMAGE`、`NAUTRA`、`PATH`
+- そのプログラムが読み込むもの: `BASH_ENV`、`LD_PRELOAD`、`NODE_OPTIONS`、`OPENSSL_CONF` や、
+  `GIT_` で始まるすべてなど（全体は `src/envfile.almd` にあります）
+
+そこに書いていた場合は、comide を起動する側の環境変数か `~/.config/golemide/.env` に移して
+ください。これは、信頼できないプロジェクトを囲い込む仕組みではありません。モデルの接続先など、
+ほかの変数は `.env` で決められます。
 
 `read` のルールは、読むツールすべて（`read`、`outline`、`search`、`tree`）に効きます。
 `edit` のルールは、ファイルを書く 2 つのツールの両方に効きます。パスは書き方ではなく

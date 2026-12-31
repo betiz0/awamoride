@@ -54,8 +54,9 @@ let OF_SKILLS = ["skill"]
 let OF_SERVERS = ["mcp_tools", "mcp_describe", "mcp_call"]
 
 // What this machine and this run have. `search` is a search engine that answers; `almide`
-// the toolchain; `confined` a terminal behind nautra's door (--confined).
-type Here = { skills: Bool, servers: Bool, search: Bool, almide: Bool, confined: Bool }
+// the toolchain; `confined` a terminal behind nautra's door (--confined); `helper` a
+// conversation another comide started (exploring.almd).
+type Here = { skills: Bool, servers: Bool, search: Bool, almide: Bool, confined: Bool, helper: Bool }
 
 // The tools a conversation is given, the ones enabled that cannot work here, each with why,
 // and the names in the settings that are no tool.
@@ -78,6 +79,7 @@ fn unusable_reason(name: String, here: Here) -> String =
   if name == "web_search" and not here.search then "no search engine answers (COMIDE_SEARXNG_URL)"
   else if (name == "cell" or name == "reference") and not here.almide then "almide is not installed on this machine"
   else if name == "cell" and here.confined then "a cell does not run in the confined terminal (--confined)"
+  else if name == "explore" and here.helper then "a helper cannot start a helper"
   else ""
 
 // Why solve cannot be called where the person has not enabled it (toolkit.Setup.solve_reason).
@@ -101,7 +103,7 @@ let DIRECTLY = " Edit the files directly with edit and write."
 // or when there is no such tool at all (`run` says that).
 fn not_offered(s: toolkit.Setup, name: String) -> String =
   if list.contains(shown(s), name) then ""
-  else if name == "solve" and list.contains(s.offered, "solve") then s.solve_reason + DIRECTLY
+  else if name == "solve" and list.contains(s.offered, "solve") then (string.strip_suffix(s.solve_reason, ".") ?? s.solve_reason) + "." + DIRECTLY
   else match list.find(s.unusable, (row) => row.0 == name) {
     some(row) => name + " cannot be used in this conversation: " + row.1 + ". Go on without it.",
     none => if list.contains(CHOSEN, name) then name + " is not enabled in this conversation. Enabling it is for the user to do (\"tools\" in their settings), not for you."
@@ -116,8 +118,8 @@ fn name_of(t: Value) -> String = value.get_string(value.get(t, "function") ?? va
 // The schemas of the tools named.
 fn definitions_for(names: List[String]) -> List[Value] = list.filter(definitions_all(names), (t) => list.contains(names, name_of(t)))
 
-let NOWHERE = Here { skills: false, servers: false, search: false, almide: false, confined: false }
-let EVERYTHING = Here { skills: true, servers: true, search: true, almide: true, confined: false }
+let NOWHERE = Here { skills: false, servers: false, search: false, almide: false, confined: false, helper: false }
+let EVERYTHING = Here { skills: true, servers: true, search: true, almide: true, confined: false, helper: false }
 
 test "with nothing set, a conversation has the few tools and no other" {
   let bare = offer([], NOWHERE)
@@ -141,6 +143,9 @@ test "what is enabled and cannot work here is not offered, and says why" {
   assert_eq(confined.names, ALWAYS + ["reference"])
   assert_eq(list.map(confined.unusable, (r) => r.0), ["cell"])
   assert_eq(list.map(offer(["cell"], NOWHERE).unusable, (r) => r.0), ["cell", "reference"])
+  let helper = offer(["explore", "map"], { ...NOWHERE, helper: true })
+  assert_eq(helper.names, ALWAYS + ["map"])
+  assert_eq(helper.unusable, [("explore", "a helper cannot start a helper")])
 }
 
 test "a skill and an MCP server each bring their own tools" {
@@ -179,6 +184,7 @@ test "a tool that is not here is refused with why, and only one not enabled is t
   let on = { ...s, offered: ALWAYS + ["solve"], solve_reason: "headers cannot be passed to golemide." }
   assert_eq(shown(on), ALWAYS)
   assert_eq(not_offered(on, "solve"), "headers cannot be passed to golemide. Edit the files directly with edit and write.")
+  assert(string.contains(not_offered({ ...on, solve_reason: "No model." }, "solve"), "No model. Edit"))
   assert_eq(not_offered({ ...on, solve_ok: true, solve_reason: "" }, "solve"), "")
 }
 

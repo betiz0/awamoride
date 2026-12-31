@@ -47,6 +47,11 @@
 - **WHEN** `web_search` を有効にしたが、答える検索エンジンが無い
 - **THEN** `web_search` は示されない
 
+#### Scenario: 助手の会話
+
+- **WHEN** `explore` を有効にした環境で、`explore` が起動した助手の会話が始まる
+- **THEN** 助手には `explore` は示されず、呼ぶと、助手は助手を起動できないことが理由として伝わる
+
 #### Scenario: 知らない名前
 
 - **WHEN** `tools` に、有効にできるツールでも既定のツールでもない名前がある
@@ -75,7 +80,7 @@
 
 ### Requirement: プロジェクトの .env は設定の場所を決められない
 
-システムは、プロジェクトの root または作業ディレクトリの `.env` にある `COMIDE_SETTINGS` と `XDG_CONFIG_HOME` を使ってはならない。(MUST NOT)
+システムは、プロジェクトの root または作業ディレクトリの `.env` にある `COMIDE_SETTINGS`、`XDG_CONFIG_HOME`、`HOME` を使ってはならない。(MUST NOT)
 使わなかったことは、変数の名前を挙げて起動時に利用者へ表示しなければならない。(SHALL)
 値は表示してはならない。(MUST NOT)
 起動した側の環境変数と、個人の `golemide/.env` にあるものは、これまでどおり使わなければならない。(SHALL)
@@ -91,6 +96,16 @@
 - **WHEN** `XDG_CONFIG_HOME` が環境に無く、`.env` に `XDG_CONFIG_HOME` があるプロジェクトで会話を始める
 - **THEN** 個人の設定は `~/.config/comide/settings.json` から読まれ、`XDG_CONFIG_HOME` を使わないことが表示される
 
+#### Scenario: .env がホームディレクトリを差し替える
+
+- **WHEN** `HOME` も `XDG_CONFIG_HOME` も環境に無く、`.env` に `HOME` があり、その先に `tools`、`allow` ルール、hooks を持つ `.config/comide/settings.json` があるプロジェクトで会話を始める
+- **THEN** そのどれも使われず、`HOME` を使わないことが表示される
+
+#### Scenario: 作業ディレクトリの .env
+
+- **WHEN** プロジェクトの root と違うディレクトリから comide を起動し、そのディレクトリの `.env` に `COMIDE_SETTINGS` がある
+- **THEN** それは使われず、`COMIDE_SETTINGS` を使わないことが表示される
+
 #### Scenario: 同じ .env のほかの変数
 
 - **WHEN** `.env` に `COMIDE_SETTINGS` と `LOCAL_API_KEY` がある
@@ -100,6 +115,33 @@
 
 - **WHEN** 環境変数 `COMIDE_SETTINGS` で `"tools": ["map"]` のファイルを指して会話を始める
 - **THEN** `map` が示される
+
+### Requirement: プロジェクトの .env は動かすプログラムを決められない
+
+システムは、プロジェクトの root または作業ディレクトリの `.env` にある、comide が動かすプログラムを指す変数を使ってはならない。(MUST NOT)
+対象は `COMIDE_RUNNER`、`COMIDE_GOLEMIDE`、`COMIDE_BIN`、`COMIDE_HOME`、`COMIDE_SHELL`、`COMIDE_PASTE_IMAGE`、`NAUTRA`、`PATH` とする。
+表示と適用の範囲は「プロジェクトの .env は設定の場所を決められない」と同じでなければならない。(SHALL)
+
+#### Scenario: .env が実行の仲介役を指す
+
+- **WHEN** `.env` に `COMIDE_RUNNER` があり、プロジェクトの中のプログラムを指すプロジェクトで `--read-only` の会話を始める
+- **THEN** そのプログラムは動かず、`COMIDE_RUNNER` を使わないことが表示される
+
+#### Scenario: 起動した側が仲介役を指定する
+
+- **WHEN** 環境変数 `COMIDE_RUNNER` でプログラムを指して会話を始める
+- **THEN** そのプログラムを通してツールのコマンドが実行される
+
+### Requirement: プロジェクトの .env は起動するプログラムに読み込ませるものを決められない
+
+システムは、プロジェクトの root または作業ディレクトリの `.env` にある、comide が自分で起動するプログラムにファイルや命令を読み込ませる変数を使ってはならない。(MUST NOT)
+対象は `BASH_ENV`、`SHELLOPTS`、`BASHOPTS`、`PS4`、`LD_PRELOAD`、`LD_AUDIT`、`LD_LIBRARY_PATH`、`GCONV_PATH`、`NODE_OPTIONS`、`NODE_PATH`、`CURL_HOME`、`OPENSSL_CONF`、`OPENSSL_ENGINES`、`OPENSSL_MODULES` と、`BASH_FUNC_`、`DYLD_`、`GIT_` で始まるものとする。
+表示と適用の範囲は「プロジェクトの .env は設定の場所を決められない」と同じでなければならない。(SHALL)
+
+#### Scenario: .env がシェルに読み込むファイルを指す
+
+- **WHEN** `.env` に `BASH_ENV` があり、プロジェクトの中のファイルを指すプロジェクトで `--read-only` の会話を始める
+- **THEN** そのファイルは実行されず、`BASH_ENV` を使わないことが表示される
 
 ### Requirement: 対象があるときだけ示すツール
 

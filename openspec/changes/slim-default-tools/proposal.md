@@ -13,7 +13,8 @@
 - `skill` はスキルがあるときだけ、`mcp_tools`、`mcp_describe`、`mcp_call` は MCP サーバーがあるときだけ示す。
 - 示していないツールをモデルが呼んだときは、許可を求めずに断り、理由を伝える。
 - 示していないツールを勧める文を、プロンプト、ツールの説明、ツールの結果、`@` で名指した画像の案内から除く。
-- **BREAKING** プロジェクトと作業ディレクトリの `.env` にある `COMIDE_SETTINGS` と `XDG_CONFIG_HOME` を使わない。取得したリポジトリが、`.env` で自分の設定ファイルを個人の設定として読ませ、ツール、`allow` ルール、hooks を有効にできる穴を塞ぐ。会話と `comide errand` の両方に効く。
+- **BREAKING** プロジェクトと作業ディレクトリの `.env` にある `COMIDE_SETTINGS`、`XDG_CONFIG_HOME`、`HOME` を使わない。取得したリポジトリが、`.env` で自分の設定ファイルを個人の設定として読ませ、ツール、`allow` ルール、hooks を有効にできる穴を塞ぐ。会話と `comide errand` の両方に効く。
+- **BREAKING** 同じ `.env` にある、動かすプログラムを指す変数（`COMIDE_RUNNER`、`COMIDE_GOLEMIDE` など）と、`bash` や `git` にファイルを読み込ませる変数（`BASH_ENV`、`LD_PRELOAD`、`GIT_*` など）を使わない。今は、`--read-only` で会話を始めただけで、プロジェクトの中のプログラムが確認なしに動く。
 - `solve` の説明の矛盾と、見出しや箇条書きの前で改行が落ちている箇所を直す。
 - 既定の固定文に、プロジェクトのパスを除いて 8,000 字の上限を設け、テストで守る。
 - `--loop tools` にも同じツールの選び方を適用する。
@@ -37,4 +38,6 @@ JSON で返答する形式とその説明（`errand` と共有する土台）は
 - テスト: 各モジュールの単体テスト、`ci/check.sh`、`ci/cells-check.sh`
 - 文書: `README.md`、`README.ja.md`、`docs/cells.md`、`--help` の説明（`src/agent.almd` の `CHAT_USAGE`）
 - 利用者への影響: 設定を加えるまで、Web 検索、記憶の追加、`solve` への委譲、画像の確認、`explore` は使えない。前に残した記憶は、これまでどおり読み込まれる。プロジェクトの `.env` で設定ファイルを指定していた場合は、環境変数か `~/.config/golemide/.env` に移す必要がある。
+- プロジェクトの `.env` にあるこれらの変数は、ターミナルのコマンドにも渡らなくなる（例: `GIT_AUTHOR_NAME`、`NODE_OPTIONS`）。必要なら環境変数か `~/.config/golemide/.env` に移す。
+- 計測: `bench/tb2` の `comide` は `solve` 用のモデルを渡すので、`bench/tb2/settings.json` で `solve` を有効にして続ける。`outline` や `map` などほかのツールは有効にしないので、この変更より前の結果とは条件が違う。
 - 外部依存は増えない。`comide errand` と nautra の中で動く agent（`src/enclosed.almd`）のプロンプトは変わらない。

@@ -33,7 +33,7 @@
 - ツールの説明を呼び出し時に取り寄せる仕組みは作らない。
 - 会話の途中でツールを増減するコマンドは作らない。
 - スキル一覧の説明の上限（400 字）は変えない。短くしたときに合うスキルを選べるかを測っていないため、利用者が 2026-12-31 にこの変更から外すと決めた。
-- `.env` にあるほかの変数の扱いは変えない。
+- `.env` にある、設定の場所とプログラムに関わらない変数の扱いは変えない（Decision 9・11）。
 
 ## Decisions
 
@@ -71,15 +71,25 @@
 
 8. **落ちている改行は、連結する側で補う。** `"""` の文字列は末尾の改行が落ちるので、続けて `+` でつなぐ箇所に `"\n"` を明示する。`penned.system_prompt` と `agent.system_prompt` のつなぎ目を対象にする。
 
-9. **プロジェクトの `.env` から、設定の場所を決める変数を受け取らない。** `envfile.load` は、root と作業ディレクトリの `.env` にある `COMIDE_SETTINGS` と `XDG_CONFIG_HOME` を環境に入れず、断った名前を呼び出し元に返す。個人の `golemide/.env` は対象にしない。会話と `errand` は、返った名前を起動時に知らせる。
+9. **プロジェクトの `.env` から、設定の場所を決める変数を受け取らない。** `envfile.load` は、root と作業ディレクトリの `.env` にある `COMIDE_SETTINGS`、`XDG_CONFIG_HOME`、`HOME` を環境に入れず、断った名前を呼び出し元に返す。個人の `golemide/.env` は対象にしない。会話と `errand` は、返った名前を起動時に知らせる。
    - `.env` は `settings.load` より先に読まれるので、今はリポジトリが自分のファイルを個人の設定として読ませ、`--trust-project` を経ずに `allow` と hooks も通せる。`tools` だけを捨ててもこの穴は残る。利用者は 2026-12-31 に、全体を塞ぐことを選んだ。
-   - `XDG_CONFIG_HOME` も、個人の設定ファイルの場所を差し替えられるので同じに扱う。
+   - `XDG_CONFIG_HOME` と `HOME` も、個人の設定ファイルの場所を差し替えられるので同じに扱う。`HOME` は、最小構成のコンテナのように環境に無いときだけ効く。
    - 代替案: `.env` を読む前に設定を読む。個人の `golemide/.env` にある `COMIDE_SETTINGS` まで効かなくなるため採らない。
 
 10. **comide 由来のモジュールを直接変更する。** 新しいモジュールや拡張点は作らない。comide がツールを加えた変更を取り込むときは、既定の組と有効にできる組のどちらに入れるかを決める必要がある。どちらにも入っていないツールがあれば失敗する単体テストを置き、見落としを防ぐ。
    - 代替案: 絞り込みを別のモジュールに置き、`tools.definitions_all` の結果を外から削る。本文、説明の相互参照、拒否は元のモジュールの中にあり、結局そこも変えることになるため採らない。
    - 対価: comide の変更を `git am -3`（`docs/upstream.md`）で取り込むとき、`penned`、`agent`、`tools`、`turn` で衝突が増える。代わりに、示すツールの判定が 1 か所になり、`turn.almd` の別の分岐と `write` の説明の置換が無くなる。
    - 撤回条件: REPL 化で既定の組が `cell` に替わった時点で、この変更のうち不要になった部分を外す。comide が同じ仕組みを持てば、そちらに合わせる。
+
+11. **プロジェクトの `.env` から、動かすプログラムを決める変数も受け取らない。** 仕組みは Decision 9 と同じで、断る名前を `src/envfile.almd` の一覧に加える。
+   - 設定の場所だけを塞いでも、`COMIDE_RUNNER` や `COMIDE_GOLEMIDE` があれば、`--read-only` で会話を始めただけでプロジェクトのプログラムが動く。利用者は 2026-12-31 に、この変更で塞ぐことを選んだ。
+   - `.env` の値は、comide が起動する `bash`、`git`、`node`（OpenSpec）、`curl` にも渡る。`BASH_ENV`、`BASH_FUNC_*`、`PS4`、`LD_PRELOAD`、`LD_AUDIT`、`GIT_DIR`、`GIT_CONFIG_*`、`NODE_OPTIONS` で同じことができるのを実際に確かめたので、`COMIDE_*` だけでなくこれらも断る。
+   - 代替案: 受け取ってよい名前だけを並べる。API キーの変数名は `models.json` で利用者が自由に決め、ターミナルのコマンドが `.env` の値に頼ることもあるので、壊れるものが多く採らない。
+   - 代替案: `.env` の値を、起動するプログラムに渡さない。golemide とツールがキーを環境変数で受け取るため採らない。
+   - 対価: 断る名前の一覧を保つ必要がある。プログラムを指す変数を新しく設けるときは、この一覧に加える。
+   - 残る穴: `.env` は、モデルの接続先（`LOCAL_BASE_URL` など）、`--confined` の範囲（`COMIDE_CONFINED_NET`、`COMIDE_CONFINED_READS`、`COMIDE_CONFINED_TOOLS`）、書き出し先（`COMIDE_COST_FILE`、`COMIDE_LOG_DIR`）、試験用の返答（`COMIDE_FAKE`）を今も決められる。golemide も自分で `.env` を読む。どれもこの変更では扱わない。
+
+12. **`bench/tb2` の `comide` では `solve` を有効にする。** `bench/tb2/settings.json` をコンテナに入れ、`COMIDE_SETTINGS` で指す。計測の条件にも書き出す。利用者が 2026-12-31 に選んだ。
 
 ## Risks / Trade-offs
 
@@ -96,6 +106,6 @@
 { "tools": ["outline", "map", "look", "solve", "explore", "web_search", "web_fetch", "remember", "cell", "reference"] }
 ```
 
-プロジェクトの `.env` にある `COMIDE_SETTINGS` と `XDG_CONFIG_HOME` は、起動する側の環境変数か `~/.config/golemide/.env` に移す。
+プロジェクトの `.env` にある `COMIDE_SETTINGS`、`XDG_CONFIG_HOME`、`HOME` と、Decision 11 の変数は、起動する側の環境変数か `~/.config/golemide/.env` に移す。
 
 戻すときは変更を revert する。`tools` は古い版では読まれないだけなので、設定ファイルを直す必要は無い。

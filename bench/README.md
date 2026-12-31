@@ -25,6 +25,10 @@ told otherwise). They hold the whole of what was sent to the model and what it a
 bundle, `comide -p TASK --yes`), `errand` (`comide errand TASK`, the binary alone, built by
 `tb2/linux/build.sh`), `meta-harness` (the agent published with that paper).
 
+The `comide` runs have `solve` beside the default tools: `tb2/settings.json` enables it.
+Runs made before the default tools were cut to a few also had `outline`, `map` and the
+others, so they are not runs of the same comide.
+
 Two sets of ten tasks. `tasks-dev.txt`: their runs may be read and changes made because of
 them; their score decides nothing. `tasks-held-out.txt`: nothing of them is read but their
 names and a measurement's rows. One run of ten tasks varies by about three tasks from one
