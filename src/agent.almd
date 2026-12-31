@@ -51,36 +51,54 @@ import self.pictures
 import self.exported
 import self.openspec
 
-// The tools loop's system prompt. Without solve (Decision 10), the model edits the
-// files itself: golemide cannot reach the conversation's model.
-fn system_prompt(root: String, solve: Bool) -> String = """
-You are comide, a coding assistant working in the project at ${root}. You talk with the user and use tools to look at and change the code.
-
-""" + (if solve then """The division of labour: you decide what to change; golemide does the changing. When a command can tell whether the work is done (a test suite, a build, a checker), or you can find one (a test file, cargo test, pytest, go test, npm test), hand the change to solve with that command as verify. Do this before writing any of the implementation yourself: solve reads the code, edits it, runs the command and retries on the failures on its own, at a fraction of the cost of the same steps here. golemide reads the code and the tests itself, so do not read them for it: when the request already names the command, call solve first, with the request as the task; otherwise look only as much as you need to find the command and state the task.
-
+// What the tools loop is told of solve, where it can be called. When to use it is the
+// written loop's words (penned.almd): the two describe one tool.
+let SOLVE_HOW = """
 Finding the command, when the request does not name one: the project says how its tests run, in its build and test configuration (the build file, the package's scripts, a Makefile, the CI workflow, the README or contributing notes). Read that rather than guessing. verify is a claim that the work is done, so the command must:
 - exist as written: every program, script, target and path in it comes from what you read. Never invent a name, such as the test binary a build produces.
 - run all the tests: look for tests the configuration leaves out (skipped, ignored, disabled, or compiled only behind an option) and include what turns them on, without editing the test files unless the user asked.
 - fail when a test fails: nothing after it may replace its exit status.
 When you are not sure it does all three, run it once with shell before solve: on the unfinished code it should run the tests and fail on the missing work, not on the command.
 
-Edit yourself only when solve does not fit: no command can check the change, or it is a line or two you can already see in full. When solve reports the command passing, the work is done: do not run the command again, and do not tidy what golemide wrote (warnings, style) unless the user asked for it. If solve stops without passing, read its report, then call it again with a sharper task or finish the rest yourself.
+Do not tidy what golemide wrote (warnings, style) unless the user asked for it. If solve stops without passing, read its report, then call it again with a sharper task or finish the rest yourself.
+"""
 
-""" else """The division of labour: you decide what to change, and change the files yourself with edit and write. When a command can tell whether the work is done (a test suite, a build, a checker), or you can find one (a test file, cargo test, pytest, go test, npm test), run it with shell on the unfinished code to see what fails, make the changes yourself, and run it again until it passes. Look at the project's build and test configuration to find the exact command rather than guessing.
+// How the web is used, by which of its two tools are here.
+fn web_bullet(offered: List[String]) -> String = {
+  let search = list.contains(offered, "web_search")
+  let fetch = list.contains(offered, "web_fetch")
+  if not search and not fetch then ""
+  else "\n- For what the project cannot tell you, such as library documentation, an unfamiliar error or a recent release, use "
+    + (if search and fetch then "web_search and then web_fetch the page that answers" else if search then "web_search" else "web_fetch on the page that answers, when you have its address")
+    + ". Say which page an answer came from" + (if search then ", and do not present a snippet you have not read as fact." else ".")
+}
 
-""") + """How to work:
-- Look before you change anything. In a project you have not seen, start with map or tree. Read narrowly, by symbol, lines or grep, rather than whole large files.
-- When you need several things you can already name (files or symbols to read, outlines, searches), ask for them all in one reply. Every call in a reply runs before the next model call, and each model call is slow: one reply with five reads is much faster than five replies with one.
-- Look with tree, map, outline, search and read, never with shell (no ls, cat, grep or find): they need no permission, and shell does.
+// The tools loop's system prompt. It speaks of the tools in `offered` (tools.shown) and of
+// no other. Without solve (Decision 10), the model edits the files itself.
+fn system_prompt(root: String, offered: List[String]) -> String = {
+  let has_ = (name: String) => list.contains(offered, name)
+  """
+You are comide, a coding assistant working in the project at ${root}. You talk with the user and use tools to look at and change the code.
+
+The division of labour: you decide what to change, and change the files yourself with edit and write. When a command can tell whether the work is done (a test suite, a build, a checker), or you can find one (a test file, cargo test, pytest, go test, npm test), run it with shell on the unfinished code to see what fails, make the changes yourself, and run it again until it passes. Look at the project's build and test configuration to find the exact command rather than guessing.
+""" + "\n\n" + (if has_("solve") then (string.strip_prefix(penned.SOLVE_BULLET, "- ") ?? penned.SOLVE_BULLET) + "\n\n" + SOLVE_HOW + "\n\n" else "")
+  + "How to work:\n- Look before you change anything. In a project you have not seen, start with " + (if has_("map") then "map or tree" else "tree")
+  + ". Read narrowly, by symbol, lines or grep, rather than whole large files.\n- When you need several things you can already name (files or symbols to read, "
+  + (if has_("outline") then "outlines, " else "") + """
+searches), ask for them all in one reply. Every call in a reply runs before the next model call, and each model call is slow: one reply with five reads is much faster than five replies with one.
+""" + "\n- Look with " + tools.listed(tools.lookers(offered)) + """
+, never with shell (no ls, cat, grep or find): they need no permission, and shell does.
 - Change a file yourself with edit, copying old exactly from what read showed, without the line numbers. Use write for a new file or a complete rewrite.
 - Run tests and other commands with shell. The user may decline.
-- For what the project cannot tell you, such as library documentation, an unfamiliar error or a recent release, use web_search and then web_fetch the page that answers. Say which page an answer came from, and do not present a snippet you have not read as fact.
+""" + web_bullet(offered) + """
+
 - Every write is syntax-checked first. If an edit is refused, read the reason, look again, and retry.
 
 When you answer:
 - Be brief. Say what you changed and how you know it works. If nothing checked it, say so.
 - Answer in the language the user wrote in.
 """
+}
 
 // ---- slash commands --------------------------------------------------------------------
 
@@ -185,23 +203,27 @@ effect fn solve_names_for(spec: String, ds: List[registry.Definition], file_prob
   else { ...names, strong: names.model, strong_defined: "", note: "COMIDE_SOLVE_STRONG_MODEL " + strong_set + ": " + strong_problem + "; using " + names.model + " instead" }
 }
 
-// Whether golemide can be called for `spec` now, and why not (Decision 10).
-effect fn solve_ok_now(spec: String) -> (Bool, String) = {
-  let file = registry.read()!
-  let solve_set = string.trim(env.get("COMIDE_SOLVE_MODEL") ?? "")
-  let using = if solve_set != "" then solve_set else spec
-  let problem = read_problem_for(using, file, model.legacy_ok(using)!)
-  if problem != "" then (false, problem)
-  else match registry.solve_for(spec, solve_set, file.definitions) {
-    ok(_) => (true, ""),
-    err(e) => (false, e),
+// Why solve cannot be called for `spec`, "" when it can (Decision 10): the person has not
+// enabled it, or golemide cannot call the model. The one judgement of it: the start, every
+// request, /model and /resume ask here. Only the main model's read failure stops solve; the
+// strong name falls back to it (C-7).
+effect fn solve_problem(enabled: Bool, spec: String, file: registry.Read) -> String =
+  if not enabled then tools.SOLVE_OFF
+  else {
+    let solve_set = string.trim(env.get("COMIDE_SOLVE_MODEL") ?? "")
+    let using = if solve_set != "" then solve_set else spec
+    let problem = read_problem_for(using, file, model.legacy_ok(using)!)
+    if problem != "" then problem
+    else match registry.solve_for(spec, solve_set, file.definitions) { ok(_) => "", err(e) => e }
   }
-}
+
+// Whether the person enabled solve, which holds for the whole conversation.
+fn solve_enabled(place: Place) -> Bool = list.contains(place.setup.offered, "solve")
 
 // What the tools work with: the project, golemide, a scratch directory of this process's
 // own, and the helpers found on this machine. The second value is a startup note about
 // COMIDE_SOLVE_STRONG_MODEL, shown once.
-effect fn setup_of(opts: options.Options) -> Result[(toolkit.Setup, String), String] = {
+effect fn setup_of(opts: options.Options, solve_on: Bool) -> Result[(toolkit.Setup, String), String] = {
   // Made new, with a name nobody could have made first: scripts are written here and run.
   let scratch = fs.create_temp_dir("comide-")!
   let has_ctxgate = match process.output(process.ProcessCommand { cmd: "bash", args: ["-c", "command -v ctxgate"] }) { ok(st) => st.code == 0, err(_) => false }
@@ -215,11 +237,10 @@ effect fn setup_of(opts: options.Options) -> Result[(toolkit.Setup, String), Str
   // golemide 0.4.0's own default is a model its provider withdrew on 2026-11-20
   // (cf:glm-5.3-flash, HTTP 410): left to it, every solve failed. Unset, solve runs on
   // the conversation's model.
-  let solve_set = string.trim(env.get("COMIDE_SOLVE_MODEL") ?? "")
   let file = registry.read()!
   let ds = file.definitions
   let names = solve_names_for(opts.model, ds, file.problem)!
-  let solve_reason = match registry.solve_for(opts.model, solve_set, ds) { ok(_) => "", err(e) => e }
+  let solve_reason = solve_problem(solve_on, opts.model, file)!
   let solve_timeout_s = int.parse(string.trim(env.get("COMIDE_SOLVE_TIMEOUT_S") ?? "")) ?? 300
   let explore_set = string.trim(env.get("COMIDE_EXPLORE_MODEL") ?? "")
   ok((toolkit.Setup { root: opts.root, golemide: opts.golemide, scratch: scratch, ctxgate: has_ctxgate, searx: searx,
@@ -268,7 +289,7 @@ effect fn chat(opts0: options.Options) -> Result[Int, String] = {
   let has_hooks = not list.is_empty(value.as_object(loaded.settings.hooks) ?? [])
   // The programs and addresses whose tools can be reached (mcp.almd), by name only.
   let servers = mcp.servers_of(loaded.settings.mcp)
-  let (setup_base, solve_note) = setup_of(opts0)!
+  let (setup_base, solve_note) = setup_of(opts0, list.contains(loaded.settings.tools, "solve"))!
   if solve_note != "" then options.show(opts0, ui.note_line(opts0.ui, solve_note))!
   let setup0 = { ...setup_base, allow_rules: loaded.settings.allow, ask_rules: loaded.settings.ask, deny_rules: loaded.settings.deny,
     hooks_json: if has_hooks then json.stringify(loaded.settings.hooks) else "",
@@ -277,10 +298,22 @@ effect fn chat(opts0: options.Options) -> Result[Int, String] = {
   // If it cannot be had, the conversation does not start.
   let door = if opts0.confined and opts0.written then some(confined.open(opts0.root, setup0.scratch, setup0.scratch + "/terminal")!) else none
   guard not (opts0.confined and not opts0.written) else err("--confined is for the written loop; it cannot be used with --loop tools")
-  let setup = match door {
+  let setup1 = match door {
     some(d) => { ...setup0, door_url: d.url, door_token: d.token },
     none => setup0,
   }
+  // The skills by name and a line each (skills.almd); their text is read when asked for.
+  let known = skills.for_project(opts0.root)!
+  // Which tools this conversation has (tools.offer), settled here once. What a tool needs is
+  // looked for only when the tool is enabled.
+  let wanted = loaded.settings.tools
+  let offer = tools.offer(wanted, tools.Here { skills: not list.is_empty(known), servers: not list.is_empty(servers),
+    search: list.contains(wanted, "web_search") and web.search_answers(setup1.searx)!,
+    almide: (list.contains(wanted, "cell") or list.contains(wanted, "reference")) and not list.is_empty(reference.installed()!),
+    confined: option.is_some(door) })
+  let setup = { ...setup1, offered: offer.names, unusable: offer.unusable }
+  if not list.is_empty(offer.unknown) then
+    options.show(opts0, ui.note_line(opts0.ui, "\"tools\" in your settings names what is no tool here, and it is left out: " + list.join(offer.unknown, ", ")))!
   if option.is_some(door) then options.show(opts0, ui.note_line(opts0.ui, "terminal confined by nautra: writes under " + opts0.root + " and /tmp, "
     + (if string.trim(env.get("COMIDE_CONFINED_NET") ?? "") == "" then "no network" else "network: " + string.trim(env.get("COMIDE_CONFINED_NET") ?? ""))))!
   if not list.is_empty(servers) then options.show(opts0, ui.note_line(opts0.ui, "MCP servers: " + list.join(list.map(servers, (sv) => sv.name), ", ")))!
@@ -292,8 +325,6 @@ effect fn chat(opts0: options.Options) -> Result[Int, String] = {
   if not list.is_empty(notes) then
     options.show(opts0, ui.note_line(opts0.ui, "read " + list.join(list.map(notes, (n) => briefing.shown_path(opts0.root, n.path)), ", ")))!
   let briefed = briefing.section(opts0.root, notes)
-  // The skills by name and a line each (skills.almd); their text is read when asked for.
-  let known = skills.for_project(opts0.root)!
   if not list.is_empty(known) then
     options.show(opts0, ui.note_line(opts0.ui, "skills: " + list.join(list.map(known, (k) => k.name), ", ")))!
   // What was kept from earlier sessions here (memory.almd). Last, because it is the part
@@ -302,17 +333,16 @@ effect fn chat(opts0: options.Options) -> Result[Int, String] = {
   // Asked in writing (the default), the model is told the shape of its reply, the
   // terminal's rules and the tools as things to write (penned.almd); with --loop tools,
   // the tools are sent and this file's own words say how to use them.
-  let without = (if opts0.written and not web.search_answers(setup.searx)! then ["web_search"] else [])
-    + (if list.is_empty(reference.installed()!) then ["reference", "cell"] else if option.is_some(door) then ["cell"] else [])
-  let context = "\n" + tools.project_context(setup)!
-  let opening = (if opts0.written then penned.system_prompt(opts0.root, without, opts0.live) else system_prompt(opts0.root, true)) + context
-  let opening_plain = (if opts0.written then penned.system_prompt(opts0.root, without + ["solve"], opts0.live) else system_prompt(opts0.root, false)) + context
+  let context = "\n\n" + tools.project_context(setup)!
+  let told_of = (names: List[String]) => (if opts0.written then penned.system_prompt(opts0.root, names, opts0.live) else system_prompt(opts0.root, names)) + context
+  let opening = told_of(setup.offered)
+  let opening_plain = told_of(list.filter(setup.offered, (n) => n != "solve"))
   let tail = list.filter([if option.is_some(door) then confined.note(opts0.root, env.get("COMIDE_CONFINED_NET") ?? "") else "",
-    if opts0.written then penned.toolchains()! else "", briefed, skills.section(known), mcp.section(servers),
+    if opts0.written and list.contains(setup.offered, "reference") then penned.toolchains()! else "", briefed, skills.section(known), mcp.section(servers),
     if at_start.printed == "" then "" else "Said by a check the user set up to run at the start of a session:\n" + at_start.printed, remembered], (part) => part != "")
   let system = list.join([opening] + tail, "\n\n")
   let system_plain = list.join([opening_plain] + tail, "\n\n")
-  let fresh = options.Session { messages: [convo.message("system", if opts0.solve_ok then system else system_plain)], cost: 0.0, allow_shell: opts0.yes, steps: 0, check: "" }
+  let fresh = options.Session { messages: [convo.message("system", if setup.solve_ok then system else system_plain)], cost: 0.0, allow_shell: opts0.yes, steps: 0, check: "" }
   let _ = fs.mkdir_p(home + "/.comide")
   // A kept conversation taken up again (sessions.almd), under the system prompt just
   // written; or a new one, named by when it starts.
@@ -334,10 +364,11 @@ effect fn chat(opts0: options.Options) -> Result[Int, String] = {
     history_file: home + "/.comide/history", home: home,
     session_id: match kept { some(k) => if k.id == "" then int.to_string(datetime.now_ms()) else k.id, none => int.to_string(datetime.now_ms()) },
     system_with: system, system_without: system_plain }
+  let judged = options.with_solve_ok(opts0, setup.solve_ok)
   if not opts0.live then {
-    let talk0 = Talk { opts: opts0, s: start, open: false }
+    let talk0 = Talk { opts: judged, s: start, open: false }
     let after = one_turn(talk0, setup_now(talk0, place)!,
-      context_for(opts0.root, "", opts0.prompt)!, place)!
+      context_for(opts0.root, "", opts0.prompt, list.contains(setup.offered, "look"))!, place)!
     penned.close(setup)!
     // A helper's conversation is not the person's: kept, it would be the one --continue finds.
     // Record the level actually sent to this model, so a later default change does not
@@ -354,7 +385,7 @@ effect fn chat(opts0: options.Options) -> Result[Int, String] = {
     let tui = option.is_some(saved)
     let (_, cols) = if tui then term.size()! else (24, opts0.ui.width)
     // Where what is typed while a request is worked is held (waiting.almd).
-    let seated = { ...options.with_terminal(opts0, tui, ui.Ui { color: opts0.ui.color, width: int.max(40, int.min(160, cols)) }), aside: if tui then setup.scratch + "/aside" else "" }
+    let seated = { ...options.with_terminal(judged, tui, ui.Ui { color: opts0.ui.color, width: int.max(40, int.min(160, cols)) }), aside: if tui then setup.scratch + "/aside" else "" }
     // OpenSpec is offered here, once, where the terminal is the person's.
     openspec.offer(seated.ui, openspec_present, seated.tui, place.setup.root, openspec.refused_file(home), none)!
     let outcome = match talk(seated, place) {
@@ -457,13 +488,8 @@ effect fn marks_of(home: String, root: String, id: String) -> List[Mark] = {
 effect fn setup_now(t: Talk, place: Place) -> toolkit.Setup = {
   let file = registry.read()!
   let ds = file.definitions
-  let solve_set = string.trim(env.get("COMIDE_SOLVE_MODEL") ?? "")
   let names = solve_names_for(t.opts.model, ds, file.problem)!
-  // Only the main model's read failure stops solve; the strong name falls back to it (C-7).
-  let using = if solve_set != "" then solve_set else t.opts.model
-  let read_problem = read_problem_for(using, file, model.legacy_ok(using)!)
-  let solve_reason = if read_problem != "" then read_problem
-    else match registry.solve_for(t.opts.model, solve_set, ds) { ok(_) => "", err(e) => e }
+  let solve_reason = solve_problem(solve_enabled(place), t.opts.model, file)!
   let explore_set = string.trim(env.get("COMIDE_EXPLORE_MODEL") ?? "")
   { ...place.setup, keep_dir: t.keep, aside: t.opts.aside,
     solve_ok: solve_reason == "", solve_model: names.model, solve_strong: names.strong,
@@ -539,7 +565,7 @@ effect fn talk(opts0: options.Options, place: Place) -> Result[Int, String] = {
             none => match command_of(text) {
               some(c) => slash(t, place, Slash { name: canonical(c.name), arg: c.arg })!,
               none => if string.trim(text) == "" then t
-                else { ...one_turn(t, setup_now(t, place)!, with_context(t, text)!, place)!, ran: "" },
+                else { ...one_turn(t, setup_now(t, place)!, with_context(t, place, text)!, place)!, ran: "" },
             },
           }
           // What was typed while the request was worked and did not reach the model is
@@ -601,15 +627,30 @@ effect fn bang(t: Talk, place: Place, command: String) -> Talk = {
 
 // The request as the model is given it: with what the person ran themselves since the
 // last one, and with the files they named with `@` said to be files.
-effect fn with_context(t: Talk, text: String) -> String = context_for(t.opts.root, t.ran, text)!
+effect fn with_context(t: Talk, place: Place, text: String) -> String = context_for(t.opts.root, t.ran, text, list.contains(place.setup.offered, "look"))!
 
-effect fn context_for(root: String, ran: String, text: String) -> String = {
+// `can_look`: the look tool is here, the one way an image can be seen.
+effect fn context_for(root: String, ran: String, text: String, can_look: Bool) -> String = {
   let words = list.filter_map(string.split(string.replace(text, "\n", " "), " "), (w) => string.strip_prefix(w, "@"))
   let files = list.filter(list.map(words, (w) => string.strip_suffix(w, "/") ?? w), (w) => w != "" and fs.exists(absolute(w, root)))
   (if ran == "" then "" else "[The user ran this themselves, in the project, before asking:]\n" + ran + "\n\n")
     + text
-    + (if list.is_empty(files) then "" else "\n\n[Named with @, in the project: " + list.join(files, ", ") + ". Look at them before you answer"
-      + (if list.any(files, pictures.is_image) then ": an image with the look tool, which shows it to a model that takes images" else "") + ".]")
+    + (if list.is_empty(files) then "" else "\n\n[Named with @, in the project: " + list.join(files, ", ") + ". " + looking(files, can_look) + "]")
+}
+
+let CANNOT_SEE = "There is no way to see an image in this conversation: say so to the user, and that enabling the look tool (\"tools\" in their settings) would let you have one looked at."
+
+fn looking(files: List[String], can_look: Bool) -> String =
+  if not list.any(files, pictures.is_image) then "Look at them before you answer."
+  else if can_look then "Look at them before you answer: an image with the look tool, which shows it to a model that takes images."
+  else if list.all(files, pictures.is_image) then CANNOT_SEE
+  else "Look at the ones that are not images before you answer. " + CANNOT_SEE
+
+test "an image named with @ is to be looked at only where there is a tool that looks" {
+  assert_eq(looking(["a.py"], false), "Look at them before you answer.")
+  assert(string.contains(looking(["a.png"], true), "with the look tool"))
+  assert_eq(looking(["a.png"], false), CANNOT_SEE)
+  assert(string.starts_with(looking(["a.png", "a.py"], false), "Look at the ones that are not images"))
 }
 
 // One request, worked by the loop the session was started with. Before sending, make the
@@ -713,6 +754,7 @@ effect fn told(t: Talk, place: Place, c: Slash) -> Unit = {
     "model: " + t.opts.model + " · " + (if t.opts.written then "asked in writing, one terminal" else "tools sent as tool calls (--loop tools)")
       + (if setup.door_url != "" then " · terminal confined by nautra" else ""),
     "thinking: " + (if thinking == "" then "not set" else thinking) + " (/thinking to change)",
+  ] + tools_told(setup_now(t, place)!, config_dir()!) + [
     "project: " + t.opts.root,
     "session: " + t.id + " · " + convo.usd(s.cost) + " over " + int.to_string(s.steps) + " model calls · kept in " + sessions.dir_for(place.home, t.opts.root),
     "settings: " + config_dir()! + "/comide/settings.json, " + settings.project_file(t.opts.root),
@@ -732,7 +774,8 @@ effect fn told(t: Talk, place: Place, c: Slash) -> Unit = {
   else if c.name == "/skills" then (if list.is_empty(setup.skills) then ["no skills were found (a skill is a directory with a SKILL.md, in .comide/skills or ~/.config/comide/skills)"] else list.map(setup.skills, (k) => k.0 + ": " + k.1))
   else if c.name == "/agents" then {
     let explore_set = string.trim(env.get("COMIDE_EXPLORE_MODEL") ?? "")
-    ["comide has one helper: explore, which it hands a question about the code to, so that the reading does not fill this conversation.",
+    if not list.contains(setup.offered, "explore") then ["comide has one helper, explore, and it is not enabled: add \"explore\" to \"tools\" in " + config_dir()! + "/comide/settings.json to use it"]
+    else ["comide has one helper: explore, which it hands a question about the code to, so that the reading does not fill this conversation.",
       "It runs read-only on " + (if explore_set == "" then t.opts.model else explore_set) + " (COMIDE_EXPLORE_MODEL), and its cost is counted in the session's. There are no helpers to define."]
   }
   else if c.name == "/doctor" then doctor(t, place)!
@@ -741,6 +784,29 @@ effect fn told(t: Talk, place: Place, c: Slash) -> Unit = {
     none => ["no command " + c.name + "; /help lists them"],
   }
   for line in lines { println(ui.note_line(u, line)) }
+}
+
+// The tools as /status tells of them: the ones always here, the ones the person enabled, the
+// enabled ones that cannot work now and why, and what is left to enable.
+fn tools_told(s: toolkit.Setup, config: String) -> List[String] = {
+  let here = tools.shown(s)
+  let stopped = s.unusable + (if list.contains(s.offered, "solve") and not s.solve_ok then [("solve", s.solve_reason)] else [])
+  let off = list.filter(tools.CHOSEN, (n) => not list.contains(here, n) and not list.any(stopped, (row) => row.0 == n))
+  ["tools: " + list.join(list.filter(here, (n) => not list.contains(tools.CHOSEN, n)), ", "),
+    "tools enabled: " + listed(list.filter(here, (n) => list.contains(tools.CHOSEN, n)))]
+    + list.map(stopped, (row) => "enabled, but cannot be used here: " + row.0 + ": " + row.1)
+    + ["tools not enabled: " + listed(off) + (if list.is_empty(off) then "" else " (add them to \"tools\" in " + config + "/comide/settings.json)")]
+}
+
+test "/status tells the enabled tools from the ones that cannot work and the ones not enabled" {
+  let s = toolkit.Setup { root: "/w", golemide: "golemide", scratch: "/tmp", ctxgate: false, searx: "", solve_model: "", solve_strong: "", runner: "",
+    solve_reason: "headers cannot be passed to golemide", offered: tools.ALWAYS + ["map", "solve"], unusable: [("web_search", "no search engine answers")] }
+  let lines = tools_told(s, "/c")
+  assert_eq(list.get(lines, 0), some("tools: read, search, tree, edit, write, shell"))
+  assert_eq(list.get(lines, 1), some("tools enabled: map"))
+  assert_eq(list.get(lines, 2), some("enabled, but cannot be used here: web_search: no search engine answers"))
+  assert_eq(list.get(lines, 3), some("enabled, but cannot be used here: solve: headers cannot be passed to golemide"))
+  assert(string.starts_with(list.get(lines, 4) ?? "", "tools not enabled: outline, look, explore, web_fetch,"))
 }
 
 fn listed(rules_: List[String]) -> String = if list.is_empty(rules_) then "(nothing)" else list.join(rules_, ", ")
@@ -906,7 +972,8 @@ effect fn resume(t: Talk, place: Place, arg: String) -> Talk = {
         // It comes back with its own marks; this conversation's stay with its own name.
         let id = if k.id == "" then t.id else k.id
         let its = if k.id == "" then [] else marks_of(place.home, t.opts.root, id)!
-        let (ok_solve, reason) = solve_ok_now(m)!
+        let reason = solve_problem(solve_enabled(place), m, registry.read()!)!
+        let ok_solve = reason == ""
         if ok_solve != t.opts.solve_ok then println(ui.note_line(u, if ok_solve then "solve is available again with " + m + "."
           else "solve is not available with " + m + ": " + reason + " The model will edit the files directly."))
         let taken_up = sessions.taken_up([convo.message("system", system_for(place, ok_solve))], k.session, t.s.allow_shell)
@@ -970,7 +1037,8 @@ effect fn apply_model(t: Talk, place: Place, to: String, save: Bool) -> Talk = {
     err(e) => { println(ui.note_line(u, e + "; still " + t.opts.model)); t },
     ok(_) => {
       let level = model.effort_or_default(to, t.opts.effort)!
-      let (ok_solve, reason) = solve_ok_now(to)!
+      let reason = solve_problem(solve_enabled(place), to, registry.read()!)!
+      let ok_solve = reason == ""
       let saved = if not save then ""
         else if not registry.can_save_default(to, (registry.read()!).definitions) then
           " · could not save the default: a model with the same name is defined in models.json"
@@ -1135,11 +1203,15 @@ comide --list-models
                    $COMIDE_RUNNER, else none); KIND is read, shell or solve. aitrium uses
                    it to confine each call and keep the keys out of it
 
-solve runs on the conversation's model when golemide can call it (a legacy name, or a
-models.json model with api openai-completions and no headers); otherwise the model edits
-the files directly. COMIDE_SOLVE_MODEL and COMIDE_SOLVE_STRONG_MODEL choose other models in
+The model has read, search, tree, edit, write and the terminal. Others are used only when
+"tools" in ~/.config/comide/settings.json names them: outline, map, look, solve, explore,
+web_search, web_fetch, remember, cell, reference. A project's settings cannot name them.
+
+solve (only when enabled in "tools") runs on the conversation's model when golemide can
+call it (a legacy name, or a models.json model with api openai-completions and no
+headers); otherwise the model edits the files directly. COMIDE_SOLVE_MODEL and COMIDE_SOLVE_STRONG_MODEL choose other models in
 the same form. Sampling settings and thinking levels are not passed to golemide.
-look shows an image to COMIDE_IMAGE_MODEL
+look (only when enabled in "tools") shows an image to COMIDE_IMAGE_MODEL
 (default cf:gemma-4-26b), since the conversation's model may not take images.
 A solve may take COMIDE_SOLVE_TIMEOUT_S seconds (default 300); golemide stops in time to
 say how far it got.
@@ -1169,7 +1241,8 @@ effect fn cli(raw: List[String]) -> Int = {
     let root = absolute(opt(args, "--root") ?? ".", env.cwd() ?? ".")
     // .env belongs to the project and may name a key or COMIDE_SOLVE_MODEL: load it once
     // before the model list and conversation branches decide availability (C-10).
-    let _ = envfile.load(envfile.dirs_for(root)!)!
+    let env_note = envfile.refused_note(envfile.load(envfile.dirs_for(root)!)!)
+    if env_note != "" then eprintln(ui.note_line(ui.detect()!, env_note))
     if has(args, "--list-models") then {
       let note = registry.notice()!
       if note != "" then eprintln(ui.note_line(ui.detect()!, note))
@@ -1197,7 +1270,6 @@ effect fn cli(raw: List[String]) -> Int = {
       effort: started.effort,
       model_given: started.given_model,
       effort_given: started.given_effort,
-      solve_ok: result.is_ok(registry.solve_for(started.model, string.trim(env.get("COMIDE_SOLVE_MODEL") ?? ""), registry.definitions()!)),
       max_steps: int.parse(opt(args, "--max-steps") ?? "0") ?? 0,
       max_tokens: 16384,
       yes: has(args, "--yes"),
@@ -1221,12 +1293,32 @@ effect fn cli(raw: List[String]) -> Int = {
   }
 }
 
-test "the tools loop leaves solve out when golemide cannot be called" {
-  let with_solve = system_prompt("/p", true)
-  let without_solve = system_prompt("/p", false)
-  assert(string.contains(with_solve, "hand the change to solve"))
-  assert(not string.contains(string.to_lower(without_solve), "solve"))
-  assert(string.contains(without_solve, "change the files yourself with edit and write"))
+test "the tools loop speaks of the tools it has, and solve is for one case only" {
+  let every = tools.offer(tools.CHOSEN, tools.EVERYTHING).names
+  let with_solve = system_prompt("/p", every)
+  assert(string.contains(with_solve, "\nsolve is for one case only: code that is already there"))
+  assert(string.contains(with_solve, "change the files yourself with edit and write"))
+  assert(not string.contains(with_solve, "Do this before writing any of the implementation yourself"))
+  assert(string.contains(with_solve, "\n- Look with read, outline, search, tree and map, never with shell"))
+  assert(string.contains(with_solve, "(files or symbols to read, outlines, searches), ask"))
+  let plain = system_prompt("/p", tools.ALWAYS)
+  assert(not string.contains(string.to_lower(plain), "solve"))
+  assert(string.contains(plain, "change the files yourself with edit and write"))
+  assert(string.contains(plain, "start with tree. "))
+  assert(string.contains(plain, "\n- Look with read, search and tree, never with shell"))
+  for name in ["map", "outline", "web_", "reference", "remember", "explore"] { assert(not string.contains(plain, name)) }
+  for start in ["How to work:", "- Look before", "- When you need", "- Change a file", "- Run tests", "- Every write", "When you answer:"] {
+    assert(string.contains(plain, "\n" + start))
+    assert(string.contains(with_solve, "\n" + start))
+  }
+}
+
+test "the tools loop speaks of each web tool only when it is here" {
+  let searching = system_prompt("/p", tools.ALWAYS + ["web_search"])
+  assert(string.contains(searching, "\n- For what the project cannot tell you") and string.contains(searching, "web_search") and not string.contains(searching, "web_fetch"))
+  let fetching = system_prompt("/p", tools.ALWAYS + ["web_fetch"])
+  assert(string.contains(fetching, "\n- For what the project cannot tell you") and string.contains(fetching, "web_fetch") and not string.contains(fetching, "web_search"))
+  assert(string.contains(system_prompt("/p", tools.ALWAYS + ["web_search", "web_fetch"]), "use web_search and then web_fetch the page that answers. Say which page"))
 }
 
 test "an option's value is its value, even when it looks like an option" {

@@ -40,32 +40,161 @@ fn tool(name: String, desc: String, props: List[(String, Value)], required: List
       ("required", value.array(list.map(required, (r) => value.string(r))))])),
   ]))])
 
-fn definitions() -> List[Value] = definitions_without([])
+// ---- which of them a conversation has ------------------------------------------------
 
-// The tool schemas, with the named ones left out (Decision 10: solve is not shown when
-// golemide cannot call the conversation's model).
-fn definitions_without(without: List[String]) -> List[Value] =
-  let all = if list.contains(without, "solve") then list.map(definitions_all(), (t) => {
-    let f = value.get(t, "function") ?? value.object([])
-    if value.get_string(f, "name") ?? "" == "write" then {
-      let desc = string.replace(value.get_string(f, "description") ?? "", " To implement or fix code that a command can check, use solve instead.", "")
-      value.object([("type", value.get(t, "type") ?? value.null()), ("function", value.object([("name", value.string("write")), ("description", value.string(desc)),
-        ("parameters", value.get(f, "parameters") ?? value.null())]))])
-    } else t
-  }) else definitions_all()
-  list.filter(all, (t) =>
-    not list.contains(without, value.get_string(value.get(t, "function") ?? value.object([]), "name") ?? ""))
+// The tools every conversation has. search and tree are among them because a session that
+// only looks has no terminal to look with, and in the others the terminal asks first.
+let ALWAYS = ["read", "search", "tree", "edit", "write", "shell"]
 
-test "solve is left out of the schemas, and write stops pointing at it" {
-  let all = definitions()
-  assert(list.any(all, (t) => value.get_string(value.get(t, "function") ?? value.object([]), "name") ?? "" == "solve"))
-  let plain = definitions_without(["solve"])
-  assert(not list.any(plain, (t) => value.get_string(value.get(t, "function") ?? value.object([]), "name") ?? "" == "solve"))
-  let write = list.find(plain, (t) => value.get_string(value.get(t, "function") ?? value.object([]), "name") ?? "" == "write") ?? value.null()
-  assert(not string.contains(value.get_string(value.get(write, "function") ?? value.object([]), "description") ?? "", "solve"))
+// The ones the person adds by name, with "tools" in their settings (settings.almd).
+let CHOSEN = ["outline", "map", "look", "solve", "explore", "web_search", "web_fetch", "remember", "cell", "reference"]
+
+// The ones that are there when what they work on is: a skill, an MCP server.
+let OF_SKILLS = ["skill"]
+let OF_SERVERS = ["mcp_tools", "mcp_describe", "mcp_call"]
+
+// What this machine and this run have. `search` is a search engine that answers; `almide`
+// the toolchain; `confined` a terminal behind nautra's door (--confined).
+type Here = { skills: Bool, servers: Bool, search: Bool, almide: Bool, confined: Bool }
+
+// The tools a conversation is given, the ones enabled that cannot work here, each with why,
+// and the names in the settings that are no tool.
+type Offer = { names: List[String], unusable: List[(String, String)], unknown: List[String] }
+
+fn offer(wanted: List[String], here: Here) -> Offer = {
+  // cell tells the model to call reference first, so the one brings the other.
+  let enabled = list.filter(CHOSEN, (n) => list.contains(wanted, n) or (n == "reference" and list.contains(wanted, "cell")))
+  let unusable = list.filter(list.map(enabled, (n) => (n, unusable_reason(n, here))), (row) => row.1 != "")
+  let stopped = list.map(unusable, (row) => row.0)
+  Offer {
+    names: ALWAYS + list.filter(enabled, (n) => not list.contains(stopped, n))
+      + (if here.skills then OF_SKILLS else []) + (if here.servers then OF_SERVERS else []),
+    unusable: unusable,
+    unknown: list.filter(list.unique(wanted), (n) => not list.contains(ALWAYS + CHOSEN + OF_SKILLS + OF_SERVERS, n)),
+  }
 }
 
-fn definitions_all() -> List[Value] = [
+fn unusable_reason(name: String, here: Here) -> String =
+  if name == "web_search" and not here.search then "no search engine answers (COMIDE_SEARXNG_URL)"
+  else if (name == "cell" or name == "reference") and not here.almide then "almide is not installed on this machine"
+  else if name == "cell" and here.confined then "a cell does not run in the confined terminal (--confined)"
+  else ""
+
+// Why solve cannot be called where the person has not enabled it (toolkit.Setup.solve_reason).
+let SOLVE_OFF = "solve is not enabled in this conversation."
+
+// The tools the model is shown now: the conversation's, without solve while it cannot be called.
+fn shown(s: toolkit.Setup) -> List[String] = if s.solve_ok then s.offered else list.filter(s.offered, (n) => n != "solve")
+
+// The ones that read the project, among those shown, in the order they are spoken of.
+fn lookers(names: List[String]) -> List[String] = list.filter(["read", "outline", "search", "tree", "map"], (n) => list.contains(names, n))
+
+// "a", "a and b", "a, b and c".
+fn listed(words: List[String]) -> String = {
+  let n = list.len(words)
+  if n < 2 then list.join(words, "") else list.join(list.take(words, n - 1), ", ") + " and " + (list.last(words) ?? "")
+}
+
+let DIRECTLY = " Edit the files directly with edit and write."
+
+// Why a call of a tool this conversation does not have is not run, or "" when it has it,
+// or when there is no such tool at all (`run` says that).
+fn not_offered(s: toolkit.Setup, name: String) -> String =
+  if list.contains(shown(s), name) then ""
+  else if name == "solve" and list.contains(s.offered, "solve") then s.solve_reason + DIRECTLY
+  else match list.find(s.unusable, (row) => row.0 == name) {
+    some(row) => name + " cannot be used in this conversation: " + row.1 + ". Go on without it.",
+    none => if list.contains(CHOSEN, name) then name + " is not enabled in this conversation. Enabling it is for the user to do (\"tools\" in their settings), not for you."
+        + (if name == "solve" then DIRECTLY else " Go on without it, or tell the user what it is needed for.")
+      else if list.contains(OF_SKILLS, name) then name + " cannot be used in this conversation: there are no skills here."
+      else if list.contains(OF_SERVERS, name) then name + " cannot be used in this conversation: no MCP servers are set up."
+      else "",
+  }
+
+fn name_of(t: Value) -> String = value.get_string(value.get(t, "function") ?? value.object([]), "name") ?? ""
+
+// The schemas of the tools named.
+fn definitions_for(names: List[String]) -> List[Value] = list.filter(definitions_all(names), (t) => list.contains(names, name_of(t)))
+
+let NOWHERE = Here { skills: false, servers: false, search: false, almide: false, confined: false }
+let EVERYTHING = Here { skills: true, servers: true, search: true, almide: true, confined: false }
+
+test "with nothing set, a conversation has the few tools and no other" {
+  let bare = offer([], NOWHERE)
+  assert_eq(bare, Offer { names: ["read", "search", "tree", "edit", "write", "shell"], unusable: [], unknown: [] })
+  // What is on the machine does not add a tool nobody asked for.
+  assert_eq(offer([], { ...EVERYTHING, skills: false, servers: false }), bare)
+}
+
+test "what is enabled is added, and cell brings reference" {
+  assert_eq(offer(["map", "web_fetch"], EVERYTHING |> (h) => { ...h, skills: false, servers: false }).names, ALWAYS + ["map", "web_fetch"])
+  assert_eq(offer(["cell"], { ...NOWHERE, almide: true }).names, ALWAYS + ["cell", "reference"])
+  assert_eq(offer(CHOSEN, EVERYTHING).names, ALWAYS + CHOSEN + OF_SKILLS + OF_SERVERS)
+}
+
+test "what is enabled and cannot work here is not offered, and says why" {
+  let no_engine = offer(["web_search", "map"], NOWHERE)
+  assert_eq(no_engine.names, ALWAYS + ["map"])
+  assert_eq(list.map(no_engine.unusable, (r) => r.0), ["web_search"])
+  assert(string.contains((list.first(no_engine.unusable) ?? ("", "")).1, "no search engine answers"))
+  let confined = offer(["cell"], { ...NOWHERE, almide: true, confined: true })
+  assert_eq(confined.names, ALWAYS + ["reference"])
+  assert_eq(list.map(confined.unusable, (r) => r.0), ["cell"])
+  assert_eq(list.map(offer(["cell"], NOWHERE).unusable, (r) => r.0), ["cell", "reference"])
+}
+
+test "a skill and an MCP server each bring their own tools" {
+  assert_eq(offer([], { ...NOWHERE, skills: true }).names, ALWAYS + ["skill"])
+  assert_eq(offer([], { ...NOWHERE, servers: true }).names, ALWAYS + ["mcp_tools", "mcp_describe", "mcp_call"])
+}
+
+test "a name that is no tool is said once, and one that need not be written is not" {
+  let o = offer(["mpa", "map", "mpa"], NOWHERE)
+  assert_eq(o.unknown, ["mpa"])
+  assert_eq(o.names, ALWAYS + ["map"])
+  assert_eq(offer(["read", "skill", "mcp_call", "shell"], NOWHERE), offer([], NOWHERE))
+}
+
+// A tool added to definitions_all (from upstream, docs/upstream.md) fails here until it is
+// decided whether every conversation has it.
+test "every tool is in one of the sets, and in one only" {
+  let sets = ALWAYS + CHOSEN + OF_SKILLS + OF_SERVERS
+  assert_eq(list.len(list.unique(sets)), list.len(sets))
+  assert_eq(list.sort(list.map(definitions_all(sets), name_of)), list.sort(sets))
+}
+
+test "a tool that is not here is refused with why, and only one not enabled is the user's to enable" {
+  let s = toolkit.Setup { root: "/w", golemide: "golemide", scratch: "/tmp", ctxgate: false, searx: "", solve_model: "", solve_strong: "", runner: "",
+    solve_reason: SOLVE_OFF, offered: ALWAYS, unusable: [("web_search", "no search engine answers")] }
+  assert_eq(not_offered(s, "read"), "")
+  assert_eq(not_offered(s, "no_such_tool"), "")
+  assert(string.contains(not_offered(s, "remember"), "not enabled"))
+  assert(string.contains(not_offered(s, "remember"), "for the user to do"))
+  let off = not_offered(s, "solve")
+  assert(string.contains(off, "solve is not enabled") and string.contains(off, "for the user to do") and string.contains(off, "directly with edit and write"))
+  assert(string.contains(not_offered(s, "web_search"), "no search engine answers"))
+  assert(not string.contains(not_offered(s, "web_search"), "settings"))
+  assert(string.contains(not_offered(s, "skill"), "no skills"))
+  assert(string.contains(not_offered(s, "mcp_call"), "no MCP servers"))
+  let on = { ...s, offered: ALWAYS + ["solve"], solve_reason: "headers cannot be passed to golemide." }
+  assert_eq(shown(on), ALWAYS)
+  assert_eq(not_offered(on, "solve"), "headers cannot be passed to golemide. Edit the files directly with edit and write.")
+  assert_eq(not_offered({ ...on, solve_ok: true, solve_reason: "" }, "solve"), "")
+}
+
+test "the web tools speak of each other only when both are here, and write never of solve" {
+  let about = (names: List[String], name: String) => value.get_string(value.get(list.find(definitions_for(names), (t) => name_of(t) == name) ?? value.null(), "function") ?? value.null(), "description") ?? ""
+  assert(about(["web_search"], "web_search") != "" and not string.contains(about(["web_search"], "web_search"), "web_fetch"))
+  assert(about(["web_fetch"], "web_fetch") != "" and not string.contains(about(["web_fetch"], "web_fetch"), "web_search"))
+  assert(string.contains(about(["web_search", "web_fetch"], "web_search"), "read the page with web_fetch before relying on it"))
+  assert(string.contains(about(["web_search", "web_fetch"], "web_fetch"), "a result from web_search"))
+  assert(about(ALWAYS + CHOSEN, "write") != "" and not string.contains(about(ALWAYS + CHOSEN, "write"), "solve"))
+  assert(string.contains(about(CHOSEN, "solve"), "code that is already there") and not string.contains(about(CHOSEN, "solve"), "default way"))
+}
+
+// Every tool there is. `names` are the ones it will be shown with: a tool speaks of another
+// only when that one is here too.
+fn definitions_all(names: List[String]) -> List[Value] = [
   tool("read", "Read a file with line numbers. Narrow it with symbol (one function or type by name), lines (\"A-B\"), or grep (a regex) with around lines of context. Read a file before editing it.",
     [prop("path", "string", "file path, relative to the project root"), prop("symbol", "string", "function, method or type name"),
      prop("lines", "string", "line range, e.g. \"40-90\""), prop("grep", "string", "regex; matching lines with context"),
@@ -82,7 +211,7 @@ fn definitions_all() -> List[Value] = [
     [prop("path", "string", "the image: png, jpg, gif or webp"), prop("question", "string", "what you need to know about it (default: a full description)")], ["path"]),
   tool("edit", "Replace text in a file. Copy old exactly from what read showed, without the line-number prefix; it is matched exactly first, then with indentation and whitespace loosened, and must match one place. The syntax of the result is checked before it is written: an edit that breaks it is refused and nothing is written.",
     [prop("path", "string", "file to change"), prop("old", "string", "the text to replace"), prop("new", "string", "the replacement")], ["path", "old", "new"]),
-  tool("write", "Create a file, or replace a file's whole content. The syntax is checked before it is written. To implement or fix code that a command can check, use solve instead.",
+  tool("write", "Create a file, or replace a file's whole content. The syntax is checked before it is written.",
     [prop("path", "string", "file to write"), prop("content", "string", "the complete file content")], ["path", "content"]),
   tool("shell", "Run a shell command in the project root: tests, builds, git. Returns the exit status and output. Long output is shortened for you, so do not pipe it through head or tail. The user may decline to run it.",
     [prop("command", "string", "the command line"), prop("timeout_s", "integer", "seconds before it is stopped (default 300)")], ["command"]),
@@ -91,12 +220,12 @@ fn definitions_all() -> List[Value] = [
      prop("reset", "boolean", "true forgets everything kept before this cell")], []),
   tool("reference", "A language's syntax and standard library, from its own toolchain, for a language you do not know well (Almide). With the language alone: the syntax as one checked program, and how to check and run a file. With a module: that module's functions with their signatures. Call it before writing the language; it is not a search of the project.",
     [prop("language", "string", "the language: almide"), prop("module", "string", "a standard library module, such as string, list, int, map, fs, json; leave out for the syntax")], ["language"]),
-  tool("solve", "The default way to change code whenever a command can check the change (tests, a build). Hands the change to golemide, which reads the code, edits it, runs verify, and retries with the failure until verify exits 0. Call it before writing the implementation yourself. Returns the status, the files changed and the end of the last verify output.",
+  tool("solve", "Hand a change to golemide, for one case only: code that is already there, and a command that already exists and tells whether the change is right (the project's test suite, its build). golemide reads the code, edits it, runs verify, and retries with the failure until verify exits 0. Not for creating files, nor with a check you have yet to write. Returns the status, the files changed and the end of the last verify output.",
     [prop("task", "string", "the change, stated precisely"), prop("verify", "string", "command whose exit status 0 means done, taken from how the project runs its tests, e.g. \"cargo test\""),
      prop("attempts", "integer", "edit/verify rounds before giving up (default 6)")], ["task", "verify"]),
-  tool("web_search", "Search the web. Use it for what the project cannot tell you: library and API documentation, error messages, versions, recent changes. Returns titles, addresses and snippets; read the page with web_fetch before relying on it.",
+  tool("web_search", "Search the web. Use it for what the project cannot tell you: library and API documentation, error messages, versions, recent changes. Returns titles, addresses and snippets" + (if list.contains(names, "web_fetch") then "; read the page with web_fetch before relying on it." else "."),
     [prop("query", "string", "the search query"), prop("max_results", "integer", "how many results (default 8)")], ["query"]),
-  tool("web_fetch", "Read a web page on the public internet as text: a result from web_search, or an address the user gave. Long pages are shortened, and the whole text is kept in a file you can read with read (lines or grep).",
+  tool("web_fetch", "Read a web page on the public internet as text: " + (if list.contains(names, "web_search") then "a result from web_search, or " else "") + "an address the user gave. Long pages are shortened, and the whole text is kept in a file you can read with read (lines or grep).",
     [prop("url", "string", "the http or https address")], ["url"]),
   tool("skill", "Open a skill by name: a procedure written down for one kind of task. The skills that exist are listed at the start of the conversation; when a request matches one, open it before doing the work and follow it.",
     [prop("name", "string", "the skill's name, as listed")], ["name"]),

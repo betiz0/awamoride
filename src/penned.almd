@@ -63,12 +63,9 @@ fn tool_line(t: Value) -> String = {
       + (if list.contains(required, p.0) then "" else ", optional") + "): " + (value.get_string(p.1, "description") ?? "")), "\n")
 }
 
-fn name_of(t: Value) -> String = value.get_string(value.get(t, "function") ?? value.object([]), "name") ?? ""
-
-// `without`: tools that cannot work here (a search with no engine to ask), left unsaid so
-// that no step is spent finding it out.
-fn tools_section(without: List[String]) -> String =
-  list.join(list.map(list.filter(tools.definitions_without(without), (t) => name_of(t) != "shell"), tool_line), "\n")
+// `offered` is the tools this conversation has (tools.shown); no other is spoken of.
+fn tools_section(offered: List[String]) -> String =
+  list.join(list.map(list.filter(tools.definitions_for(offered), (t) => tools.name_of(t) != "shell"), tool_line), "\n")
 
 // Languages the model is unlikely to know well, each with the program whose presence says
 // it is in use on this machine. The model is told one line: that the language is here and
@@ -96,14 +93,16 @@ let NOT_READ_BUT = "- Text before or after the JSON is tolerated but is not read
 fn base(root: String) -> String = string.replace(string.trim(charge.written_prompt(root)), NOT_READ, NOT_READ_BUT)
 
 test "the conversation is not told that nothing after the JSON is read" {
-  let p = system_prompt("/p", [], true)
+  let p = system_prompt("/p", tools.ALWAYS, true)
   assert(string.contains(p, NOT_READ_BUT))
   assert(not string.contains(p, NOT_READ))
 }
 
 let SOLVE_BULLET = "- solve is for one case only: code that is already there, and a command that already exists and tells whether the change is right (the project's test suite, its build). It hands the change to golemide, which reads the code, edits it, runs the command and retries, and it can take minutes. The command must exist as written, run all the tests, and fail when a test fails. When solve reports the command passing, the work is done: do not run it again. Do not use solve to create files, in an empty directory, or with a check you have yet to write: there it fails or runs out of time. Write the file yourself."
 
-fn system_prompt(root: String, without: List[String], someone: Bool) -> String = base(root) + (if someone then OWN_MACHINE else "") + """
+// A `"""` text loses the line break before its closing quotes, so what is joined under one
+// starts with its own.
+fn system_prompt(root: String, offered: List[String], someone: Bool) -> String = base(root) + (if someone then OWN_MACHINE else "") + """
 
 
 You are comide, a coding assistant, working with a user in the project at ${root}. The terminal starts there. What the user asks may be a task or a question; when you set "task_complete", your "analysis" is what the user reads as your answer: say what you changed and how you know it works, or answer the question, in the language the user wrote in. If nothing checked the work, say so. A question that needs no command is answered at once, with "commands" empty and "task_complete" true.
@@ -124,11 +123,14 @@ print("as it is, quotes and all")
 
 How the tools and the terminal divide the work:
 - To change a file, use edit, copying old exactly from what read showed, without the line numbers; use write for a new file or a complete rewrite. Every write is syntax-checked first: if one is refused, read the reason, look again, and retry. Do not write files with cat, sed or echo in the terminal when edit or write can do it.
-""" + (if list.contains(without, "solve") then "" else SOLVE_BULLET + "\n") + """- To look at code, read, outline, search, tree and map are narrower than cat and grep and never need the user's leave. In a project you have not seen, start with map or tree.
+""" + (if list.contains(offered, "solve") then "\n" + SOLVE_BULLET else "")
+  + "\n- To look at code, " + tools.listed(tools.lookers(offered)) + " are narrower than cat and grep and never need the user's leave. In a project you have not seen, start with "
+  + (if list.contains(offered, "map") then "map or tree" else "tree") + "." + """
+
 - Run tests, builds and everything else in the terminal.
 
 The tools:
-""" + tools_section(without)
+""" + "\n" + tools_section(offered)
 
 // The first request is the task; what the person says after it is said as they said it.
 fn request(messages: List[Value], text: String) -> String =
@@ -233,7 +235,7 @@ effect fn heard(opts: options.Options, scratch: String, read: registry.Read, n: 
 // then the hooks, the rules, and the person, as for a shell call in the other loop.
 effect fn permitted(opts: options.Options, setup: toolkit.Setup, allow: Bool, command: String) -> (asking.Permission, String) = {
   let held = asking.Permission { run: false, allow_from_now: allow, said: "" }
-  if setup.frozen != "" then (held, "[" + tools.frozen_reason(setup.frozen) + " To look at the project, use the tools that read: read, outline, search, tree, map.]")
+  if setup.frozen != "" then (held, "[" + tools.frozen_reason(setup.frozen) + " To look at the project, use the tools that read: " + list.join(tools.lookers(tools.shown(setup)), ", ") + ".]")
   else {
     let pre = turn.hooked(opts, setup, "PreToolUse", "shell", value.object([("command", value.string(command))]), "", "")!
     if pre.stopped then (held, "[not run: a check the user set up stopped this command:\n" + pre.reason + "]")
@@ -787,9 +789,10 @@ test "a declined command says so, with what the person said" {
 }
 
 test "the model is told of every tool but the terminal, with its arguments, and is not asked to be brief" {
-  let p = system_prompt("/p", [], false)
+  let every = tools.offer(tools.CHOSEN, tools.EVERYTHING).names
+  let p = system_prompt("/p", every, false)
   assert(string.contains(p, "- web_search: "))
-  assert(not string.contains(system_prompt("/p", ["web_search"], false), "- web_search: "))
+  assert(not string.contains(system_prompt("/p", list.filter(every, (n) => n != "web_search"), false), "web_search"))
   assert(string.contains(p, "<<<BODY hello"))
   // The example the model is shown is one the reader reads: the two were written apart,
   // and a form the prompt asks for and the reader refuses is found here, not in a session.
@@ -801,8 +804,10 @@ test "the model is told of every tool but the terminal, with its arguments, and 
   assert(string.contains(list.get(shown.orders, 0)?.args ?? "", "as it is, quotes and all"))
   assert(string.contains(p, "- edit: "))
   assert(string.contains(p, "- solve: "))
-  assert(not string.contains(system_prompt("/p", ["solve"], false), "- solve: "))
-  assert(not string.contains(system_prompt("/p", ["solve"], false), "solve is for one case only"))
+  assert(string.contains(p, "solve is for one case only"))
+  assert(not string.contains(p, "The default way to change code"))
+  assert(not string.contains(system_prompt("/p", list.filter(every, (n) => n != "solve"), false), "use solve"))
+  assert(not string.contains(system_prompt("/p", list.filter(every, (n) => n != "solve"), false), "solve is for"))
   assert(string.contains(p, "- mcp_call: "))
   assert(string.contains(p, "    path (string): "))
   assert(string.contains(p, ", optional): "))
@@ -816,4 +821,42 @@ test "a command failed when its last line is an exit code that is not zero" {
   assert(command_failed("boom\n[exit code 2]"))
   assert(not command_failed("fine\n[exit code 0]"))
   assert(not command_failed("[still running after 5 s, as job 3]"))
+}
+
+// The names of the tools a conversation has only when they are enabled, as whole words. The
+// words themselves are plain English ("look at code"), so what is looked for is how a tool
+// is spoken of: its entry, or a name beside another tool's.
+test "with nothing enabled, no tool that is not here is spoken of" {
+  // Two phrases of the errand's own (charge.written_prompt) are plain words, not the tools.
+  let p = string.replace(string.replace(system_prompt("/p", tools.ALWAYS, true), "solve the task", ""), "wait, look, and wait again", "")
+  for name in tools.CHOSEN + tools.OF_SKILLS + tools.OF_SERVERS {
+    assert(not string.contains(p, "- " + name + ": "))
+    for way in ["use " + name, "call " + name, "with " + name, name + " or ", ", " + name + ",", " and " + name + " ", "`" + name + "`"] {
+      assert(not string.contains(p, way))
+    }
+  }
+  for name in ["outline", "solve", "explore", "web_search", "web_fetch", "remember", "mcp_"] { assert(not string.contains(p, name)) }
+  assert(string.contains(p, "- To look at code, read, search and tree are narrower"))
+  assert(string.contains(p, "start with tree."))
+  for name in ["read", "search", "tree", "edit", "write"] { assert(string.contains(p, "\n- " + name + ": ")) }
+}
+
+test "every tool and every point of the prompt starts a line of its own" {
+  let every = tools.offer(tools.CHOSEN, tools.EVERYTHING).names
+  let p = system_prompt("/p", every, true)
+  for name in list.filter(every, (n) => n != "shell") { assert(string.contains(p, "\n- " + name + ": ")) }
+  for start in ["How the tools and the terminal divide the work:", "- To change a file, use edit", SOLVE_BULLET,
+    "- To look at code, read, outline, search, tree and map are", "- Run tests, builds", "The tools:\n- read: "] {
+    assert(string.contains(p, "\n" + start))
+  }
+}
+
+// Every call of every conversation is sent this (openspec: tool-offering, the size of the
+// fixed text). The project's path is in it twice and is not counted.
+let MOST_CHARS = 8000
+
+test "with nothing enabled, the fixed text stays small, however long the project's path is" {
+  let size = (root: String) => string.len(string.replace(system_prompt(root, tools.ALWAYS, true), root, ""))
+  assert_eq(size("/@@root@@"), size("/@@a-much-longer-root@@/@@under-another@@"))
+  assert(size("/@@root@@") <= MOST_CHARS)
 }

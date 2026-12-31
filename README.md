@@ -169,7 +169,7 @@ that cannot take your level, it is moved to the nearest one above it (or below w
 is none above) and the actual level is shown. On a `PROVIDER:MODEL` name, `/thinking LEVEL`
 sends the same value as `--effort LEVEL`.
 
-`solve` runs on the conversation's model when golemide can call it: a `PROVIDER:MODEL`
+`solve`, once it is [enabled](#tools), runs on the conversation's model when golemide can call it: a `PROVIDER:MODEL`
 name, or a `models.json` model whose `api` is `openai-completions` and that has no
 `headers`. On an `openai-responses` model (or one with `headers`), `solve` is not shown and
 the conversation's model edits the files directly with `edit` and `write`; setting
@@ -185,11 +185,26 @@ global `CLAUDE.md` and memory are still read.
 
 Optional: [hew](https://github.com/O6lvl4/hew), [gramide](https://github.com/O6lvl4/gramide)
 and [ctxgate](https://github.com/O6lvl4/ctxgate) on `PATH` for reading, mapping and
-summarising; a local [SearXNG](#web-search) for `web_search`.
+summarising; a local [SearXNG](#web-search) for `web_search`, once it is
+[enabled](#tools).
 
 ## Tools
 
-The model's tools are programs that already exist:
+The model's tools are programs that already exist. Every conversation has the terminal
+and `read`, `search`, `tree`, `edit` and `write`. The others are there when you ask for
+them, by name, under `tools` in `~/.config/comide/settings.json`: each tool offered is
+described to the model in every call, whether it is used or not. This enables them all:
+
+```json
+{ "tools": ["outline", "map", "look", "solve", "explore", "web_search",
+             "web_fetch", "remember", "cell", "reference"] }
+```
+
+`cell` brings `reference` with it. `skill` is there when there is a [skill](#skills), and
+`mcp_tools`, `mcp_describe` and `mcp_call` when there is an
+[MCP server](#mcp-servers), without being named. `/status` says which tools are enabled,
+which are not, and which are enabled but cannot work here, and why (no search engine
+answers, say). A tool that is not enabled is refused when the model calls it.
 
 | Tool | Program |
 |---|---|
@@ -207,7 +222,7 @@ A shell command, and the verify command `solve` would run, are asked about first
 Pages are read only from the public web.
 
 The conversation's model may take no images (the default, `cf:glm-5.3`, refuses them),
-so an image is never put into the conversation. `look` shows it to a model that does
+so an image is never put into the conversation. `look`, once enabled, shows it to a model that does
 take images, and what that model says comes back as text: a screenshot you name with
 `@` or paste with Ctrl+V, or one comide made itself. The conversation's model has then
 read about the image and not seen it, so a detail nobody asked about can be missed.
@@ -323,7 +338,7 @@ that comide has no use for, `/login` say, is answered with what to do instead.
 A project has one file of notes that outlive a session:
 `~/.comide/memory/<the project's path>/MEMORY.md`, a dated line per note. It is read at
 the start of every conversation in the project, and the model adds to it with the
-`remember` tool: a correction you made, a preference you stated, where something is
+`remember` tool, once that is [enabled](#tools): a correction you made, a preference you stated, where something is
 that took steps to find. `/memory` says where the file is. To change or remove a note,
 edit the file; nothing else holds what comide remembers.
 
@@ -345,7 +360,7 @@ proof.
 ## Helpers
 
 Finding where something is handled can take twenty reads, and all twenty stay in the
-conversation. The `explore` tool hands such a question to a helper: another comide,
+conversation. The `explore` tool, once it is [enabled](#tools), hands such a question to a helper: another comide,
 started with `--read-only`, in a conversation of its own. Only its answer comes back.
 
 The helper runs on `$COMIDE_EXPLORE_MODEL`, the conversation's model unless set; a fast,
@@ -505,6 +520,14 @@ Of a project's file only `ask` and `deny` are used as found, since they can only
 comide more careful. Its `allow` rules and hooks are used after you start comide once
 with `--trust-project`, and only while the file stays exactly as it was then.
 
+`tools` names the [tools](#tools) to add, and the names of all your files are taken
+together. A project's `tools` is never used, trusted or not, and comide says so.
+
+Nor can a project say where your settings are: `COMIDE_SETTINGS` and `XDG_CONFIG_HOME` in
+the `.env` of the project or of the working directory are not used, in a conversation or
+an errand, and comide names the one it left out. If you kept one there, set it in the
+environment comide is started from, or in `~/.config/golemide/.env`.
+
 A rule on `read` speaks for every tool that reads (`read`, `outline`, `search`,
 `tree`), and a rule on `edit` for both tools that write a file. Paths are compared as
 the place they name: `a/../.env`, `././.env` and `.ENV` are `.env` to a deny or an ask
@@ -616,7 +639,7 @@ the words you wrote with `@` are files to look at.
 
 ## Web search
 
-`web_search` needs a SearXNG with JSON answers on, bound to this machine:
+`web_search` and `web_fetch` are there once [enabled](#tools). `web_search` needs a SearXNG with JSON answers on, bound to this machine:
 
 ```sh
 mkdir -p ~/.config/searxng

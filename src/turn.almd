@@ -152,7 +152,7 @@ effect fn step(opts: options.Options, setup: toolkit.Setup, s: options.Session, 
   } else {
     // Check the very input and tools about to be sent, including what was said meanwhile
     // and compacted since the last call (C-5).
-    let tool_defs = tools.definitions_without(if opts.solve_ok then [] else ["solve"])
+    let tool_defs = tools.definitions_for(tools.shown(setup))
     // One read decides the threshold, the estimate and the send (C-5).
     let read = registry.read()!
     let defined = registry.find(read.definitions, opts.model)
@@ -316,7 +316,19 @@ fn command_rest(u: ui.Ui, command: String) -> String = {
   list.join(if more > 0 then lines + ["    " + ui.dim(u, "… " + int.to_string(more) + " more lines")] else lines, "\n")
 }
 
+// A call of a tool this conversation does not have (tools.not_offered) is answered here,
+// before a hook hears of it or the person is asked about its command.
 effect fn run_call(opts: options.Options, setup: toolkit.Setup, c: model.ToolCall, ran: Ran) -> Ran = {
+  let why = tools.not_offered(setup, c.name)
+  if why == "" then run_offered(opts, setup, c, ran)!
+  else {
+    options.show(opts, "\n" + ui.call_line(opts.ui, c.name, tools.call_label(c.name, c.arguments)))!
+    options.show(opts, ui.result_line(opts.ui, "not run: " + c.name + " is not available here", true))!
+    { ...ran, results: ran.results + [convo.tool_message(c.id, "Not run: " + why)] }
+  }
+}
+
+effect fn run_offered(opts: options.Options, setup: toolkit.Setup, c: model.ToolCall, ran: Ran) -> Ran = {
   let u = opts.ui
   options.show(opts, "\n" + ui.call_line(u, c.name, tools.call_label(c.name, c.arguments)))!
   // A cell is asked about like a command, so the person sees more of it than its first line.

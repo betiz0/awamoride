@@ -63,6 +63,10 @@ while time.time() - t0 < 60:
 EOF
 }
 
+# The person's settings for the cases that use a tool a conversation does not have unless it
+# is enabled (tools.almd): all of them.
+printf '%s\n' '{ "tools": ["outline", "map", "look", "solve", "explore", "web_search", "web_fetch", "remember", "cell", "reference"] }' > "$tmp/all-tools.json"
+
 almide=${ALMIDE:-almide}
 say "== almide test"
 "$almide" test > "$tmp/test.out" 2>&1 || { bad "almide test"; tail -20 "$tmp/test.out"; }
@@ -559,7 +563,7 @@ replies = [say([{"tool": "remember", "args": {"note": "the staging db is read-on
 for i, r in enumerate(replies, 1):
     json.dump(r, open(f"{sys.argv[1]}/reply-{i}.json", "w"))
 EOF
-tl() { HOME="$tmp/home" LOCAL_BASE_URL=http://127.0.0.1:9/v1 LOCAL_API_KEY=none COMIDE_FAKE="$tmp/fake" ./comide "$@" --model local:stand-in --root "$tmp/tl"; }
+tl() { COMIDE_SETTINGS="$tmp/all-tools.json" HOME="$tmp/home" LOCAL_BASE_URL=http://127.0.0.1:9/v1 LOCAL_API_KEY=none COMIDE_FAKE="$tmp/fake" ./comide "$@" --model local:stand-in --root "$tmp/tl"; }
 tl -p "keep a note" --yes > "$tmp/tl1.out" 2> "$tmp/tl1.err"
 same "exit 0, with the written loop as the default" "0" "$?"
 same "the terminal command beside the tool ran" "ran" "$(cat "$tmp/tl/ran.txt" 2>/dev/null)"
@@ -604,7 +608,7 @@ replies = [say([{"command": "@body:make", "wait_s": 10}], tail=body),
 for i, r in enumerate(replies, 1):
     json.dump(r, open(f"{sys.argv[1]}/reply-{i}.json", "w"))
 EOF
-HOME="$tmp/home" LOCAL_BASE_URL=http://127.0.0.1:9/v1 LOCAL_API_KEY=none COMIDE_SEARXNG_URL=http://127.0.0.1:9 COMIDE_FAKE="$tmp/fake" \
+COMIDE_SETTINGS="$tmp/all-tools.json" HOME="$tmp/home" LOCAL_BASE_URL=http://127.0.0.1:9/v1 LOCAL_API_KEY=none COMIDE_SEARXNG_URL=http://127.0.0.1:9 COMIDE_FAKE="$tmp/fake" \
   ./comide -p "make it" --yes --model local:stand-in --root "$tmp/bd" > "$tmp/bd.out" 2> "$tmp/bd.err"
 same "exit 0" "0" "$?"
 same "the text ran as it was written" "}2" "$(cat "$tmp/bd/made.out" 2>/dev/null)"
@@ -665,7 +669,7 @@ replies = [say([{"tool": "reference", "args": {"language": "almide"}},
 for i, r in enumerate(replies, 1):
     json.dump(r, open(f"{sys.argv[1]}/reply-{i}.json", "w"))
 EOF
-( cd "$tmp/pt" && HOME="$tmp/home" LOCAL_BASE_URL=http://127.0.0.1:9/v1 LOCAL_API_KEY=none COMIDE_SEARXNG_URL=http://127.0.0.1:9 COMIDE_FAKE="$tmp/fake" \
+( cd "$tmp/pt" && COMIDE_SETTINGS="$tmp/all-tools.json" HOME="$tmp/home" LOCAL_BASE_URL=http://127.0.0.1:9/v1 LOCAL_API_KEY=none COMIDE_SEARXNG_URL=http://127.0.0.1:9 COMIDE_FAKE="$tmp/fake" \
     python3 "$here/ci/pty-drive.py" 12 'あい@2,\x7f@3,\r@4,\x03@10,\x03@10.4' -- "$here/comide" --yes --model local:stand-in > "$tmp/pt.raw" 2>&1 )
 sed 's/'"$(printf '\033')"'\[[0-9;?]*[A-Za-z]/ /g' "$tmp/pt.raw" | tr '\r' '\n' > "$tmp/pt.txt"
 has "the input box is drawn" "│ *❯" "$tmp/pt.txt"
@@ -1013,7 +1017,7 @@ EOF
 port11=${EYES_PORT:-18941}
 python3 "$here/ci/fake-model.py" "$port11" "$tmp/eyes" & eyes=$!
 python3 -c 'import time; time.sleep(0.7)'
-( cd "$tmp/pt11" && HOME="$tmp/home" COMIDE_NOTIFY=0 COMIDE_IMAGE_MODEL=local:eyes COMIDE_PASTE_IMAGE="cp '$tmp/shot.png' \"\$1\"" LOCAL_BASE_URL="http://127.0.0.1:$port11/v1" LOCAL_API_KEY=none COMIDE_SEARXNG_URL=http://127.0.0.1:9 COMIDE_FAKE="$tmp/fake11" \
+( cd "$tmp/pt11" && COMIDE_SETTINGS="$tmp/all-tools.json" HOME="$tmp/home" COMIDE_NOTIFY=0 COMIDE_IMAGE_MODEL=local:eyes COMIDE_PASTE_IMAGE="cp '$tmp/shot.png' \"\$1\"" LOCAL_BASE_URL="http://127.0.0.1:$port11/v1" LOCAL_API_KEY=none COMIDE_SEARXNG_URL=http://127.0.0.1:9 COMIDE_FAKE="$tmp/fake11" \
     python3 "$here/ci/pty-drive.py" 12 'what is \x16@2,this@3,\r@3.5,\x03@10,\x03@10.4' -- "$here/comide" --yes --model local:stand-in > "$tmp/pt11.raw" 2>&1 )
 kill "$eyes" 2> /dev/null || true
 python3 - "$tmp/fake11" "$tmp/eyes" > "$tmp/pt11.out" <<'EOF'
@@ -1261,6 +1265,10 @@ if command -v "$almide" > /dev/null 2>&1; then
   ci/cells-check.sh > "$tmp/cells.out" 2>&1 || fails=$((fails + 1))
   cat "$tmp/cells.out"
 else say "skipped: no almide on PATH"; fi
+
+say "== the tools a conversation has: the few, the ones enabled, and the ones refused"
+ci/tools-check.sh > "$tmp/tools.out" 2>&1 || fails=$((fails + 1))
+cat "$tmp/tools.out"
 
 say "== without a task, nothing is started"
 ./comide errand > /dev/null 2>&1
@@ -1978,7 +1986,7 @@ chmod +x "$tmp/fake-golemide" "$tmp/fake-runner"
 solve_run() { # OUT FAKE EXTRA...
   out=$1; fake=$2; shift 2
   rm -f "$tmp/solve_tmp"/comide-solve-env*
-  HOME="$tmp/solve_home" LOG="$tmp/solve_log" TMPDIR="$tmp/solve_tmp" SOLVE_KEY=sk-solve-secret-321 \
+  COMIDE_SETTINGS="$tmp/all-tools.json" HOME="$tmp/solve_home" LOG="$tmp/solve_log" TMPDIR="$tmp/solve_tmp" SOLVE_KEY=sk-solve-secret-321 \
     CLOUDFLARE_ACCOUNT_ID=acc CLOUDFLARE_API_TOKEN=tok COMIDE_FAKE="$fake" \
     ./comide -p "fix it" --yes --golemide "$tmp/fake-golemide" "$@" > "$tmp/$out.out" 2> "$tmp/$out.err"
 }
@@ -2009,7 +2017,7 @@ else bad "no credential file is left with --runner"; fi
 
 sdrive() { # NAME FAKE KEYS ARGS
   rm -f "$tmp/solve_tmp"/comide-solve-env*
-  ( cd "$tmp/solve_proj" && HOME="$tmp/solve_home" LOG="$tmp/solve_log" TMPDIR="$tmp/solve_tmp" SOLVE_KEY=sk-solve-secret-321 \
+  ( cd "$tmp/solve_proj" && COMIDE_SETTINGS="$tmp/all-tools.json" HOME="$tmp/solve_home" LOG="$tmp/solve_log" TMPDIR="$tmp/solve_tmp" SOLVE_KEY=sk-solve-secret-321 \
       CLOUDFLARE_ACCOUNT_ID=acc CLOUDFLARE_API_TOKEN=tok COMIDE_NOTIFY=0 COMIDE_FAKE="$2" \
       python3 "$here/ci/pty-drive.py" 20 "$3" -- "$here/comide" --yes --golemide "$tmp/fake-golemide" $4 > "$tmp/$1.raw" 2>&1 )
   python3 - "$tmp/$1.raw" "$tmp/$1.txt" <<'EOF'
@@ -2047,7 +2055,7 @@ for i in (3, 4):
     json.dump({"content": "Nothing is left to do."}, open(f"{d}/reply-{i}.json", "w"))
 EOF
 serve_model "$rport" "$tmp/solve_refuse"
-HOME="$tmp/solve_home" SOLVE_KEY=sk-solve-secret-321 CLOUDFLARE_ACCOUNT_ID=acc CLOUDFLARE_API_TOKEN=tok \
+COMIDE_SETTINGS="$tmp/all-tools.json" COMIDE_SEARXNG_URL=http://127.0.0.1:9 HOME="$tmp/solve_home" SOLVE_KEY=sk-solve-secret-321 CLOUDFLARE_ACCOUNT_ID=acc CLOUDFLARE_API_TOKEN=tok \
   ./comide -p "fix it" --yes --loop tools --model Solve/hdr > "$tmp/solve_refuse.out" 2> "$tmp/solve_refuse.err"
 same "a conversation on a responses model exits 0" "0" "$?"
 stop_model
@@ -2059,7 +2067,7 @@ print("tools", [t["function"]["name"] for t in a["tools"]])
 print("system", "solve" in a["messages"][0]["content"])
 print("refused", "headers cannot be passed to golemide" in json.dumps(b["messages"]) and "Edit the files directly" in json.dumps(b["messages"]))
 EOF
-has "solve is absent from the tools definitions" "^tools \['read', 'outline', 'search', 'tree', 'map', 'look', 'edit', 'write', 'shell', 'cell', 'reference', 'web_search', 'web_fetch', 'skill', 'explore', 'mcp_tools', 'mcp_describe', 'mcp_call', 'remember'\]$" "$tmp/solve_refuse.sent"
+has "solve is absent from the tools definitions" "^tools \['read', 'outline', 'search', 'tree', 'map', 'look', 'edit', 'write', 'shell', 'cell', 'reference', 'web_fetch', 'explore', 'remember'\]$" "$tmp/solve_refuse.sent"
 has "and from the system prompt" "^system False$" "$tmp/solve_refuse.sent"
 has "calling solve is refused" "^refused True$" "$tmp/solve_refuse.sent"
 if [ -e "$tmp/solve_log/golemide.txt" ]; then bad "golemide is not started when solve is refused"; else say "ok: golemide is not started when solve is refused"; fi

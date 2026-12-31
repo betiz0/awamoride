@@ -5,6 +5,10 @@ takes the way of writing from `almide repl`, not its way of running: the REPL ru
 earlier `let` again for each line, so a commit bound to a name would be made again each
 time the name is read.
 
+It is not among the tools every conversation has. `"tools": ["cell"]` in
+`~/.config/comide/settings.json` enables it, and `reference` with it; to enable every tool,
+see the README's Tools section.
+
 | in a cell, at the left edge | afterwards |
 |---|---|
 | `import`, `type`, `fn` | kept as source; one of the same name replaces it |
