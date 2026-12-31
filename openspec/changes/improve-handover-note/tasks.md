@@ -29,3 +29,12 @@
 - [x] 4.2 モデルの費用がかかることを利用者に伝え、了承を得てから、長い会話 1 件以上で新旧の指示文のメモを同じ入力・同じモデルで作って比べる。`/tmp/comide-6539dbb992f69c53/before-note-1798387156816.json` が残っていれば使う。依頼、禁止事項、未完了の作業、次の一手、誤って完了とした項目を数え、戻した言葉の量も見て、結果を `design.md` の Risks に書く（会話の中身は書かない）。新しい文が劣れば直して比べ直す。了承が得られなければ、行わなかったことを同じ場所に書いて完了とする。
 - [x] 4.3 `almide check`、`almide test`、`ci/check.sh` がすべて通ることを確認する。
 - [x] 4.4 `openspec validate improve-handover-note --strict` が通ることを確認する。
+
+## 5. 検証で見つかった問題
+
+- [x] 5.1 メモの呼び出しを `claude -p` の会話のセッションから分け、置き換えた後は会話のセッションを忘れさせる（Decision 5）。`ci/handover-check.sh` で、偽の `claude` を使い、`/compact` の成功後と二度の途切れの後の呼び出しを確認する。
+- [x] 5.2 最後の返答の後に断ったときの言葉を会話に残す（Decision 1）。`ci/handover-check.sh` で、確認のコマンド（両方の方式）と最後の返答のコマンドを断った言葉が要約係に渡ることと、次の頼みごとと一緒にモデルに届くことを確認する。`almide test src/exported.almd` で、`/export` が利用者の発言として扱わないことを確認する。
+- [x] 5.3 要約係に渡す本文の 2 行目以降を字下げし、`WRITER` に見出しの説明を加える（Decision 3・4）。`almide test src/handover.almd` と `ci/handover-check.sh` で、出力の中の `USER:` の行が見出しにならないことを確認する。
+- [x] 5.4 `/compact` が失敗したとき、`/rewind` で戻れる位置を残す（Decision 5）。`ci/handover-check.sh` で、失敗した後は戻れ、置き換えた後は戻れないことを確認する。
+- [ ] 5.5 `--runner` の検査を `ci/handover-check.sh` に、`--confined` の検査を `ci/check.sh` の nautra の節に加える。`--confined` の検査は、nautra のある環境で実行して確認する。
+- [x] 5.6 `almide check`、`almide test`、`ci/check.sh`、`openspec validate improve-handover-note --strict` がすべて通ることを確認する。

@@ -8,6 +8,7 @@
 
 import self.said
 import self.charge
+import self.exchange
 
 // A result longer than this is cut in the export; the session's file has all of it.
 let RESULT_LINES = 40
@@ -47,6 +48,7 @@ fn section(m: Value, before: String, before_role: String) -> String = {
   if role == "assistant" then (if string.trim(text) == "" then "" else "## comide\n\n" + reply(text))
   else if role == "user" then {
     let own = (before_role != "assistant" or ended(before)) and not string.contains(text, charge.WRITTEN_CONFIRM_NOTE) and not string.contains(text, charge.SURE_NOTE)
+      and not string.starts_with(text, exchange.AFTER_ANSWER)
     if own then "## You\n\n" + string.trim(string.strip_prefix(text, "Task Description:\n") ?? text)
     else "### Result\n\n" + fenced(cut(text))
   }
@@ -87,6 +89,12 @@ test "a conversation is written for reading: asked, said and run, shown back, as
   assert(string.contains(text, "### Result\n\n````\n$ echo hello\nhello"))
   assert(string.contains(text, "## You\n\nand again"))
   assert(not string.contains(text, "## You\n\nAre you sure"))
+}
+
+test "what was declined after the last answer is not a request of the person's" {
+  let done = "{\"analysis\": \"Done.\", \"plan\": \"\", \"commands\": [], \"task_complete\": true}"
+  assert(string.starts_with(section(exchange.after_answer("$ make", ["later"]), done, "assistant"), "### Result"))
+  assert(string.starts_with(section(exchange.asked("later", "later"), done, "assistant"), "## You"))
 }
 
 test "a long result is cut, and said to be" {

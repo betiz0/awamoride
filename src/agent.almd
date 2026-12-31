@@ -691,9 +691,7 @@ effect fn slash(t: Talk, place: Place, c: Slash) -> Talk = {
     cleared
   }
   else if c.name == "/compact" then {
-    let noted = { ...compact(t, place)!, marks: files_only(t.marks) }
-    marks_saved(place, noted)!
-    noted
+    compact(t, place)!
   }
   else if c.name == "/goal" then aim(t, place, c.arg, c.typed)!
   else if c.name == "/plan" then {
@@ -1020,7 +1018,9 @@ effect fn compact(t: Talk, place: Place) -> Talk = {
     ok(n) => {
       println(ui.note_line(u, "a note now stands in place of the conversation (" + int.to_string(n.before / 1000) + "k → "
         + int.to_string(n.after / 1000) + "k characters, " + convo.usd(n.cost_usd) + "); what it replaced is in " + n.kept_at))
-      { ...t, s: { ...t.s, messages: n.messages, cost: t.s.cost + n.cost_usd, last_in: 0 } }
+      let noted = { ...t, s: { ...t.s, messages: n.messages, cost: t.s.cost + n.cost_usd, last_in: 0 }, marks: files_only(t.marks) }
+      marks_saved(place, noted)!
+      noted
     }
   }
 }

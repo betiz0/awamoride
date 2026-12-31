@@ -86,7 +86,13 @@ fn same_origin(to: Value, from: Value) -> Value = match origin_of(from) {
 fn told_text(said: List[String]) -> String =
   "[While you were working, the user said this. It comes from the user, like the task: take it into account from here on.]\n" + list.join(said, "\n")
 
-// The same, put at the end of a message that is there already.
+// What was declined after the model's last answer, with what the person said. No reply reads
+// it before the request ends; the next request goes out with it above.
+let AFTER_ANSWER = "[After your last answer:]\n"
+
+fn after_answer(what: String, said: List[String]) -> Value = shown(AFTER_ANSWER + what, said)
+
+// The same as told_text, put at the end of a message that is there already.
 fn with_told(m: Value, said: List[String]) -> Value = {
   let more = message("user", (value.get_string(m, "content") ?? "") + "\n\n" + told_text(said))
   match origin_of(m) {

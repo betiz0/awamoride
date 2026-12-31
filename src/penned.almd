@@ -175,7 +175,7 @@ effect fn heard(opts: options.Options, scratch: String, read: registry.Read, n: 
   let fake = string.trim(env.get("COMIDE_FAKE") ?? "")
   if fake != "" then ok(Heard { reply: some(talk.ask(n, opts.model, messages, [], MAX_TOKENS, opts.effort)!), shown: "", effort: opts.effort, step: n, responses: false, secrets: [] })
   else {
-    let once: Result[Heard, String] = match model.start_from(read, model.limits()!, opts.model, messages, [], MAX_TOKENS, opts.effort, scratch, n) {
+    let once: Result[Heard, String] = match model.start_from(read, model.limits()!, opts.model, messages, [], MAX_TOKENS, opts.effort, model.talk_session(scratch), n) {
       err(e) => err(e),
       ok(c) => {
         // The actual call decides whether it streams partial answer text (C-4, C-19).
@@ -704,14 +704,21 @@ effect fn turn(opts: options.Options, setup0: toolkit.Setup, s: options.Session,
                   // Said to be the end. What may still say it is not: the check after a
                   // change, a goal that stands, and a Stop hook, in that order.
                   var go_on = ""
+                  // What the person said in declining the check, and the check as it is told.
+                  var check_words: List[String] = []
+                  var check_told = ""
                   match watch.at_finish(work, check_rounds) {
                     Done => (),
                     RunCheck(command) => {
-                      let (out, bad, did_run, allow_now) = turn.run_check(opts, setup, command, allow)!
+                      let (out, bad, did_run, allow_now, words) = turn.run_check(opts, setup, command, allow)!
                       allow = allow_now
                       check_rounds = check_rounds + 1
                       if did_run then { work = watch.checked(work, command, bad) }
                       if did_run and bad then { go_on = watch.check_failed_note(command, out, setup.solve_reason == "") }
+                      if not list.is_empty(words) then {
+                        check_words = words
+                        check_told = turn.check_declined(command, words)
+                      }
                     },
                     Remind(command) => {
                       options.show(opts, "\n" + ui.note_line(u, "the last run of " + command + " failed; comide asks the model to go on"))!
@@ -748,6 +755,10 @@ effect fn turn(opts: options.Options, setup0: toolkit.Setup, s: options.Session,
                     let last_word = if reused_first then first_said else w.analysis
                     answer(opts, last_word, acted, if reused_first then first_shown else shown)!
                     blank = string.trim(last_word) == ""
+                    // Nothing goes back to the model now, but what the person said is not lost.
+                    let words = ran.said + check_words
+                    if not list.is_empty(words) then
+                      list.push(messages, exchange.after_answer(list.join(list.filter([if list.is_empty(ran.said) then "" else ran.seen, check_told], (p) => p != ""), "\n\n"), words))
                     ended = options.ENDED_ANSWER
                     done = true
                   } else {
@@ -755,7 +766,7 @@ effect fn turn(opts: options.Options, setup0: toolkit.Setup, s: options.Session,
                     first_shown = ""
                     if opts.live and string.trim(w.analysis) != "" and (not responses or shown == "") then
                       println("\n" + convo.answer_lines(u, string.trim(w.analysis), true))
-                    list.push(messages, exchange.shown((if had_orders then ran.seen + "\n\n" else "") + go_on, ran.said))
+                    list.push(messages, exchange.shown((if had_orders then ran.seen + "\n\n" else "") + (if check_told == "" then "" else check_told + "\n\n") + go_on, ran.said + check_words))
                     asked = false
                     acted = true
                   }

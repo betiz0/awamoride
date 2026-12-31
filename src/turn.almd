@@ -98,7 +98,7 @@ effect fn worked(opts: options.Options, setup: toolkit.Setup, s: options.Session
     t = step(opts, setup, s, { ...t, messages: convo.compacted(t.messages) })!
     // The turn ended on an answer: a Stop hook may say the work is not finished, and its
     // reason goes to the model as the next thing said.
-    if t.done and not t.interrupted and stop_rounds < STOP_ROUNDS and ended_on_answer(t.messages) then {
+    if t.done and not t.interrupted and stop_rounds < STOP_ROUNDS and t.why == options.ENDED_ANSWER then {
       let at_stop = hooked(opts, setup, "Stop", "", value.null(), "", "")!
       if at_stop.stopped then {
         stop_rounds = stop_rounds + 1
@@ -114,13 +114,6 @@ effect fn worked(opts: options.Options, setup: toolkit.Setup, s: options.Session
     options.show(opts, "\n" + ui.footer(opts.ui, t.steps, t.tin, t.tcached, t.tout, convo.usd(t.cost), convo.usd(s.cost + t.cost)))!
   { ...s, messages: t.messages, cost: s.cost + t.cost, allow_shell: t.allow, steps: s.steps + t.steps, check: t.work.check,
     goal: if t.aim_met then "" else s.goal, last_in: t.last_in, ended: t.why, effort: t.effort, effort_model: t.effort_model }
-}
-
-// Whether the last thing in the conversation is the model answering in words, not a turn
-// cut short by a step limit or an unreachable model.
-fn ended_on_answer(messages: List[Value]) -> Bool = match list.last(messages) {
-  none => false,
-  some(m) => (value.get_string(m, "role") ?? "") == "assistant" and list.is_empty(value.get_array(m, "tool_calls") ?? []),
 }
 
 // The conversation has outgrown the model: a note takes its place (handover.almd). If the
@@ -227,12 +220,12 @@ effect fn answered(opts: options.Options, setup: toolkit.Setup, t: Turn, h: wait
     },
     RunCheck(command) => {
       if opts.live then finish_answer(opts, h.reply, h.printed)!
-      let (out, bad, ran, allow_now) = run_check(opts, setup, command, t.allow)!
+      let (out, bad, ran, allow_now, words) = run_check(opts, setup, command, t.allow)!
       let checked = { ...t, allow: allow_now, check_rounds: t.check_rounds + 1, work: if ran then watch.checked(t.work, command, bad) else t.work }
       if ran and bad then said(checked, exchange.shown(watch.check_failed_note(command, out, setup.solve_reason == ""), []))
       else {
         if not opts.live then finish_answer(opts, h.reply, h.printed)!
-        ended(checked, options.ENDED_ANSWER)
+        ended(if list.is_empty(words) then checked else said(checked, exchange.after_answer(check_declined(command, words), words)), options.ENDED_ANSWER)
       }
     },
     Remind(command) => {
@@ -387,8 +380,8 @@ effect fn run_offered(opts: options.Options, setup: toolkit.Setup, c: model.Tool
 
 // The model said it was done with files changed since the check last ran: comide runs the
 // check itself, asking first as for any command. (the output, whether it failed, whether
-// it ran, shell allowed from now on)
-effect fn run_check(opts: options.Options, setup: toolkit.Setup, command: String, allow0: Bool) -> (String, Bool, Bool, Bool) = {
+// it ran, shell allowed from now on, what the person said in declining it)
+effect fn run_check(opts: options.Options, setup: toolkit.Setup, command: String, allow0: Bool) -> (String, Bool, Bool, Bool, List[String]) = {
   let u = opts.ui
   options.show(opts, "\n" + ui.call_line(u, "shell", command + "  (comide checks the change)"))!
   // comide's own check is a shell command like any other, and a hook for shell hears of it.
@@ -403,13 +396,17 @@ effect fn run_check(opts: options.Options, setup: toolkit.Setup, command: String
   }
   if not p.run then {
     options.show(opts, ui.result_line(u, "not run", true))!
-    ("", false, false, p.allow_from_now)
+    ("", false, false, p.allow_from_now, if p.said == "" then [] else [p.said])
   } else {
     let r = tools.run(setup, "shell", json.stringify(value.object([("command", value.string(command))])))!
     options.show(opts, ui.result_line(u, r.brief, r.failed))!
-    (r.text, r.failed, true, p.allow_from_now)
+    (r.text, r.failed, true, p.allow_from_now, [])
   }
 }
+
+// The check the person declined, with what they said, as the model is told of it.
+fn check_declined(command: String, said_: List[String]) -> String =
+  "$ " + command + "\n[not run: comide was to check the change with this; the user declined it and said: " + list.join(said_, "\n") + "]"
 
 // What is left of an answer once the streamed lines are on screen.
 effect fn finish_answer(opts: options.Options, r: model.Reply, printed: Int) -> Unit =

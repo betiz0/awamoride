@@ -159,7 +159,7 @@ effect fn progress(opts: options.Options, c: model.Call, shown: Shown, frame: In
 }
 
 effect fn ask_once(opts: options.Options, scratch: String, read: registry.Read, messages: List[Value], tool_defs: List[Value], step: Int) -> Result[Heard, String] = {
-  let c = model.start_from(read, model.limits()!, opts.model, messages, tool_defs, opts.max_tokens, model.effort_from(read, opts.model, opts.effort)!, scratch, step)!
+  let c = model.start_from(read, model.limits()!, opts.model, messages, tool_defs, opts.max_tokens, model.effort_from(read, opts.model, opts.effort)!, model.talk_session(scratch), step)!
   await_reply(opts, c)
 }
 

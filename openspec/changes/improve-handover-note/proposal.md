@@ -38,7 +38,8 @@
 
 - 引き継ぎメモ: `src/handover.almd`
 - 会話の記録: `src/exchange.almd`、`src/turn.almd`、`src/penned.almd`、`src/agent.almd`、`src/waiting.almd`
-- モデルへの送信: `src/model.almd`、`src/talk.almd`（印を外す）
+- モデルへの送信: `src/model.almd`、`src/talk.almd`（印を外す。メモの呼び出しを会話のセッションから分ける）
+- 書き出し: `src/exported.almd`（最後の返答の後に断った結果を、利用者の発言として扱わない）
 - 検査と文書: `ci/check.sh`、`README.md`、`README.ja.md`
 - 保存した会話に項目が 1 つ増える。印のない古い会話も今までどおり開ける。
 - 新しい依存はない。
