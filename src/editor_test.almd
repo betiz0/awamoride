@@ -27,6 +27,7 @@ test "the menu moves with the arrows, wraps, and takes a digit or Esc" {
   assert_eq(editor.menu_key(term.key("enter"), 1, 3), (1, some(1)))
   assert_eq(editor.menu_key(term.Key { kind: "char", text: "3" }, 0, 3), (0, some(2)))
   assert_eq(editor.menu_key(term.key("esc"), 1, 3), (1, some(-1)))
+  assert_eq(editor.menu_key(term.Key { kind: "ctrl", text: "c" }, 1, 3), (1, some(-1)))
   assert_eq(editor.menu_key(term.Key { kind: "char", text: "9" }, 1, 3), (1, none))
 }
 
@@ -56,6 +57,17 @@ test "a pick filters on what was typed, and goes back when erased" {
   assert_eq(editor.pick_key(term.key("down"), none_), (editor.Pick { ...none_, sel: 0 }, none))
   assert_eq(editor.pick_key(term.key("enter"), none_).1, none)
   assert_eq(editor.pick_key(term.key("esc"), none_).1, some(editor.Picked { kind: "esc", at: -1 }))
+}
+
+test "a pick's Tab leaves the filter and the selection alone" {
+  let items = [
+    editor.Item { label: "first", value: "first", search: "first", note: "", enabled: true },
+    editor.Item { label: "second", value: "second", search: "second", note: "", enabled: true },
+  ]
+  let p = editor.Pick { items: items, written: "", sel: 1 }
+  assert_eq(editor.pick_key(term.key("tab"), p), (p, none))
+  let typed = editor.Pick { items: items, written: "fi", sel: 0 }
+  assert_eq(editor.pick_key(term.key("tab"), typed), (typed, none))
 }
 
 test "a pick scrolls to keep the selection in view" {
@@ -274,8 +286,161 @@ test "a windowed history entry sends in full or returns to the multiline draft" 
     some(editor.Prompted { kind: "send", text: entry }))
 }
 
+test "wipe keeps the old frame's row count when the terminal grows or only changes height" {
+  let grown = editor.wipe((35, 2, 12), 24, 80)
+  assert(string.starts_with(grown, "\u{1b}[2A\r\u{1b}7"))
+  assert_eq(list.len(string.split(grown, "\u{1b}[B\u{1b}[K")), 12)
+  let shorter = editor.wipe((80, 5, 12), 20, 80)
+  assert(string.starts_with(shorter, "\u{1b}[5A\r\u{1b}7"))
+  assert_eq(list.len(string.split(shorter, "\u{1b}[B\u{1b}[K")), 12)
+}
+
+test "the common dynamic output suppresses wrapping around the paint" {
+  let output = editor.repaint("\r", editor.Frame { lines: ["one", "two"], line: 1, col: 0 })
+  assert(string.starts_with(output, "\u{1b}[?7l"))
+  assert(string.ends_with(output, "\u{1b}[?7h"))
+  assert_eq(list.len(string.split(output, "\u{1b}[?7l")), 2)
+  assert_eq(list.len(string.split(output, "\u{1b}[?7h")), 2)
+}
+
+test "menu frames fit the current size and keep the selected option visible" {
+  let options = [string.repeat("first", 30), "second\nline\u{1b}[2J", string.repeat("third", 40)]
+  for width in [8, 16, 35, 80, 120] {
+    for height in [1, 2, 24] {
+      let f = editor.menu_frame(ui.Ui { color: false, width: width }, "question\n?", options, 1, height, width)
+      assert(list.len(f.lines) <= height)
+      assert(f.line >= 0 and f.line < list.len(f.lines))
+      for line in f.lines {
+        assert(ui.columns(line) <= width)
+        assert(not string.contains(line, "\n"))
+        assert(not string.contains(line, "\u{1b}[2J"))
+      }
+      if width == 8 then assert(string.contains(list.get(f.lines, f.line) ?? "", "se"))
+      else assert(string.contains(list.join(f.lines, ""), "second"))
+    }
+  }
+  let many = list.map(list.range(0, 30), (i) => "option" + int.to_string(i))
+  let f = editor.menu_frame(ui.Ui { color: false, width: 35 }, "question", many, 29, 4, 35)
+  assert_eq(list.len(f.lines), 4)
+  assert(string.contains(list.get(f.lines, f.line) ?? "", "option29"))
+}
+
+test "pick frames keep the selected row or the empty result at every tested size" {
+  let items = list.map(list.range(0, 30), (i) => editor.Item {
+    label: "model-" + int.to_string(i) + (if i == 2 then "\nline\u{1b}[2J" else ""),
+    value: int.to_string(i), search: "model " + int.to_string(i), note: string.repeat("note", 12), enabled: true,
+  })
+  for width in [8, 16, 35, 80, 120] {
+    for height in [1, 2, 3, 24] {
+      let f = editor.pick_frame(ui.Ui { color: false, width: width }, "title\n?",
+        editor.Pick { items: items, written: "", sel: 29 }, height, width)
+      assert(list.len(f.lines) <= height)
+      assert(f.line >= 0 and f.line < list.len(f.lines))
+      for line in f.lines {
+        assert(ui.columns(line) <= width)
+        assert(not string.contains(line, "\n"))
+        assert(not string.contains(line, "\u{1b}[2J"))
+      }
+      assert(string.contains(list.get(f.lines, f.line) ?? "", "model-29") or width == 8)
+    }
+  }
+  let empty = editor.Pick { items: items, written: "none\n\t\u{1b}[2J", sel: 0 }
+  for height in [1, 2, 3, 24] {
+    let f = editor.pick_frame(ui.Ui { color: false, width: 35 }, "title", empty, height, 35)
+    assert(list.len(f.lines) <= height)
+    assert(string.contains(list.join(f.lines, ""), "nothing matches"))
+    assert(not string.contains(list.join(f.lines, ""), "\u{1b}[2J"))
+  }
+}
+
+// What ci/check.sh compares: every `ESC [` sequence is one space, the rest is text.
+fn seen(s: String) -> String = {
+  let parts = string.split(s, "\u{1b}")
+  var out = list.first(parts) ?? ""
+  for p in list.drop(parts, 1) {
+    let body = string.to_list(if string.starts_with(p, "[") then string.drop(p, 1) else p)
+    let n = list.len(list.take_while(body, (c) => string.contains("0123456789;?<>", c)))
+    out = out + " " + list.join(list.drop(body, int.min(n + 1, list.len(body))), "")
+  }
+  out
+}
+
+test "menu frames keep the question, the chosen row and the other numbers they had" {
+  let u = ui.Ui { color: true, width: 80 }
+  let f = editor.menu_frame(u, "question", ["first", "second"], 0, 4, 80)
+  let title = list.get(f.lines, 0) ?? ""
+  assert(string.starts_with(title, "\u{1b}[2m⎿ \u{1b}[0m"))
+  assert(string.contains(title, "\u{1b}[1mquestion\u{1b}[0m"))
+  assert(string.starts_with(list.get(f.lines, 1) ?? "", "\u{1b}[36m❯ 1. first\u{1b}[0m"))
+  assert(string.starts_with(list.get(f.lines, 2) ?? "", "  \u{1b}[2m2.\u{1b}[0m second"))
+  let guide = list.get(f.lines, 3) ?? ""
+  assert(string.starts_with(guide, "\u{1b}[2m↑↓ to choose"))
+  for width in [35, 80, 120] {
+    let narrow = editor.menu_frame(u, "question", ["first", "second"], 1, 2, width)
+    assert_eq(list.len(narrow.lines), 2)
+    assert(string.starts_with(list.get(narrow.lines, 1) ?? "", "\u{1b}[36m❯ 2."))
+  }
+}
+
+test "pick rows keep the mark and the label dimmed apart and the search mark cyan" {
+  let u = ui.Ui { color: true, width: 80 }
+  let items = [
+    editor.Item { label: "my_hyper/nope", value: "nope", search: "nope", note: "anthropic-messages is not an api this speaks", enabled: false },
+    editor.Item { label: "my_hyper/gpt-6-luna", value: "luna", search: "luna", note: "current", enabled: true },
+  ]
+  let f = editor.pick_frame(u, "Choose a model", editor.Pick { items: items, written: "", sel: 1 }, 24, 80)
+  let title = list.get(f.lines, 0) ?? ""
+  assert(string.starts_with(title, "\u{1b}[2m⎿ \u{1b}[0m"))
+  assert(string.contains(title, "\u{1b}[1mChoose a model\u{1b}[0m"))
+  assert(string.starts_with(list.get(f.lines, 1) ?? "", "\u{1b}[36m❯ \u{1b}[0m\u{1b}[2mtype to filter\u{1b}[0m"))
+  let chosen = editor.pick_row(u, (1, editor.Row { at: 1, label: "my_hyper/gpt-6-luna", note: "current", enabled: true }), 1, 80)
+  assert(string.starts_with(chosen, "\u{1b}[36m  ❯ \u{1b}[0m"))
+  assert(string.contains(chosen, "\u{1b}[36mmy_hyper/gpt-6-luna"))
+  assert(string.contains(chosen, "  \u{1b}[2mcurrent\u{1b}[0m"))
+  let typed = editor.pick_frame(u, "Choose a model", editor.Pick { items: items, written: "gu", sel: 0 }, 24, 80)
+  assert(string.starts_with(list.get(typed.lines, 1) ?? "", "\u{1b}[36m❯ \u{1b}[0mgu"))
+}
+
+test "the /model rows still match the needles ci/check.sh compares" {
+  let u = ui.Ui { color: true, width: 80 }
+  let row = editor.pick_row(u, (0, editor.Row {
+    at: 0, label: "my_hyper/nope", note: "anthropic-messages is not an api this speaks", enabled: false,
+  }), 0, 80)
+  assert(string.contains(seen(row), "×  my_hyper/nope"))
+  assert(string.contains(seen(editor.result_line(u, "Choose a model", "declined", 80)), "Choose a model   declined"))
+  assert(string.contains(seen(editor.result_line(u, "Choose a model", "my_hyper/gpt-6-luna", 80)), "Choose a model   my_hyper/gpt-6-luna"))
+}
+
+test "a result keeps the answer whole and cuts a long question first" {
+  let u = ui.Ui { color: false, width: 35 }
+  let line = editor.result_line(u, "Run this command to check the change?", "declined", 35)
+  assert(string.ends_with(line, " declined"))
+  assert(ui.columns(line) <= 35)
+  assert(not string.contains(line, "\n"))
+  assert(string.starts_with(line, "  ⎿ Run this command"))
+  let yes = editor.result_line(u, "Run this command to check the change?", "Yes", 35)
+  assert(string.ends_with(yes, " Yes"))
+  assert(ui.columns(yes) <= 35)
+  let wide = editor.result_line(u, "question\n?", "my_hyper/gpt-6-luna", 12)
+  assert(ui.columns(wide) <= 12)
+  assert(string.contains(wide, "my_hyper/gp"))
+  assert(not string.contains(wide, "\n"))
+}
+
 test "wipe after width shrink clears each row without sending the screen to tmux history" {
   let output = editor.wipe((80, 2, 12), 3, 35)
   assert(not string.contains(output, "\u{1b}[J"))
   assert_eq(output, "\r\u{1b}7\u{1b}[K\u{1b}[B\u{1b}[K\u{1b}[B\u{1b}[K\u{1b}8")
+}
+
+test "wipe for a menu or a list after a shrink clears the current rows from the cursor" {
+  let menu = editor.wipe((80, 1, 5), 20, 35)
+  assert(not string.contains(menu, "\u{1b}[J"))
+  assert(not string.contains(menu, "\u{1b}[A"))
+  assert(string.starts_with(menu, "\r\u{1b}7\u{1b}[K"))
+  assert_eq(list.len(string.split(menu, "\u{1b}[B\u{1b}[K")), 20)
+  let list_frame = editor.wipe((80, 2, 6), 20, 35)
+  assert(not string.contains(list_frame, "\u{1b}[J"))
+  assert(string.starts_with(list_frame, "\r\u{1b}7\u{1b}[K"))
+  assert_eq(list.len(string.split(list_frame, "\u{1b}[B\u{1b}[K")), 20)
 }

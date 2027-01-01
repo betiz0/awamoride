@@ -18,4 +18,9 @@
 検査が実際に使った一時ファイルを見ていない | review, apply | 呼び出しごとの一時領域で対象を一意にし、その同じファイルの権限と後始末を確かめる。 | add-models-json | 2026-12-29
 API ごとの適用項目と診断がずれる | review, apply | 診断上の対応項目を送信経路で実際に使う項目と例外に分けて照合する。 | add-models-json | 2026-12-29
 元の応答を組み直すときに既存の型・制約を保たない | review, apply | 伏せ字や引用の後に必ず既存の型と表示・実行・記録の一致を検査する。 | add-models-json | 2026-12-30
+表示範囲とカーソル復元位置を別々に計算する | review, apply | 実際に切り出した範囲の先頭を復元位置の計算にも使い最小高さで選択行の内容まで照合する。 | unify-interactive-ui-rendering | 2026-12-31
+終了時の結果表示だけ整形を通らない | review, apply | 消去後に残す行も単一行化し質問が長くても回答を識別できる幅を先に残す。 | unify-interactive-ui-rendering | 2027-01-01
+幅調整で既存の強調を落とす | review, apply | 装飾前に表示幅を配分し色付きの選択ラベルと注記を変更前と比較する。 | unify-interactive-ui-rendering | 2027-01-01
+固定部分を表示幅に含めない | review, apply | 接頭辞と可変桁の番号を含む行全体を現在幅に収め残り幅ゼロで文字を追加しない。 | unify-interactive-ui-rendering | 2026-12-31
+キー送信を再描画結果の確認と取り違える | propose, review, apply | 識別可能な複数候補を使い操作ごとの画面数と選択行と保持すべき履歴を比較する。 | unify-interactive-ui-rendering | 2027-01-01
 

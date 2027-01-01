@@ -86,6 +86,16 @@ class Screen:
                 self.x += n
 
 
+def replayable(raw):
+    """Drop the terminal-mode preamble and postamble from a PTY recording."""
+    return raw.split("\033[>1u", 1)[1].split("\033[<u", 1)[0]
+
+
+def replay_tokens(raw):
+    """Drop setup/teardown sequences but keep any menu that follows a prompt teardown."""
+    return raw.replace("\033[?2004h", "").replace("\033[>1u", "").replace("\033[<u", "")
+
+
 def capture(size, entry, keys):
     with tempfile.TemporaryDirectory() as tmp:
         home = Path(tmp) / ".comide"
@@ -97,7 +107,420 @@ def capture(size, entry, keys):
             sys.executable, Path(__file__).with_name("pty-drive.py").resolve(), "7", keys,
             "--", sys.argv[1], "--yes", "--model", "local:stand-in"
         ], cwd=tmp, env=env).decode()
-        return raw.split("\033[>1u", 1)[1].split("\033[<u", 1)[0]
+        return replayable(raw)
+
+
+MODELS = {"providers": {"model": {"baseUrl": "http://127.0.0.1:9/v1",
+  "api": "openai-completions", "apiKey": "none", "models": [
+    {"id": "alpha", "name": "Alpha"}, {"id": "beta", "name": "Beta"},
+    {"id": "gamma", "name": "Gamma"}, {"id": "delta", "name": "Delta"},
+  ]}}}
+
+
+def check_held(held, log):
+    """The rows held above the current screen, in order: the conversation log, then the
+    startup banner (five rows, clipped to the terminal width after a shrink)."""
+    assert held[:len(log)] == log, held
+    start = len(log)
+    banner = held[start:start + 5]
+    assert len(banner) == 5, held
+    assert banner[0].startswith("╭") and banner[4].startswith("╰"), banner
+    assert "✻ comide" in banner[1], banner
+    return held
+
+
+def held_before(rows, title):
+    """The rows above the current screen, which starts at the menu's title line."""
+    start = next(i for i, line in enumerate(rows) if line == title)
+    return rows[:start]
+
+
+def current_screen(rows, held):
+    """The current screen after the held rows, with only the unused rows below it dropped."""
+    assert rows[:len(held)] == held, rows
+    screen = rows[len(held):]
+    while screen and not screen[-1].strip():
+        screen.pop()
+    return screen
+
+
+def assert_menu(current, selected):
+    """The /model menu's current screen: the question, the search, the five candidates
+    with the selected one marked, and the guide, and nothing else."""
+    assert len(current) == 8, current
+    assert current[0] == "⎿ Choose a model", current
+    assert current[1] == "❯ type to filter", current
+    assert current[-1].startswith("↑↓ to choose"), current
+    assert sum("↑↓ to choose" in line for line in current) == 1, current
+    assert sum(selected in line and "❯" in line for line in current) == 1, current
+    labels = ["local:stand-in", "model/alpha · Alpha", "model/beta · Beta",
+              "model/gamma · Gamma", "model/delta · Delta"]
+    expected = []
+    for label in labels:
+        lead = "  ❯ " if label.startswith(selected) else "    "
+        expected.append(lead + label + ("  current" if label.startswith("local:") else ""))
+    assert current[2:-1] == expected, current
+
+
+def screen_position():
+    """The screen comparison keeps its start and internal rows: the normal menus and
+    paste screens are accepted, while an extra empty row right after the held rows or
+    inside the screen is rejected."""
+    log = [f"conversation {i}" for i in range(8)]
+    banner = [
+        "╭" + "─" * 78 + "╮",
+        "│ ✻ comide" + " " * 69 + "│",
+        "│" + " " * 78 + "│",
+        "│" + " " * 78 + "│",
+        "╰" + "─" * 78 + "╯",
+    ]
+    held = check_held(log + banner + ["⎿ Choose a model", "❯ type to filter"], log)
+    guide = "↑↓ to choose · enter: this conversation · ctrl+s: save as default · esc: cancel"
+    labels = ["local:stand-in", "model/alpha · Alpha", "model/beta · Beta",
+              "model/gamma · Gamma", "model/delta · Delta"]
+
+    def menu(selected):
+        return ["⎿ Choose a model", "❯ type to filter"] + [
+            ("  ❯ " if label.startswith(selected) else "    ") + label
+            + ("  current" if label.startswith("local:") else "")
+            for label in labels
+        ] + [guide]
+
+    def rows_for(screen):
+        return held + screen + [""] * (24 - len(held) - len(screen))
+
+    def accepted(screen):
+        rows = rows_for(screen)
+        current = current_screen(rows, held)
+        assert rows == held + current + [""] * (len(rows) - len(held) - len(current)), rows
+        assert current == screen, current
+        return current
+
+    selected = ["local:stand-in", "model/alpha", "model/beta", "model/gamma",
+                "model/delta", "local:stand-in", "model/alpha", "model/beta",
+                "model/gamma", "model/delta", "local:stand-in"]
+    for name in selected:
+        assert_menu(accepted(menu(name)), name)
+    for name in ("model/alpha", "model/beta"):
+        assert_menu(accepted(menu(name)), name)
+
+    after_paste = ["⎿ Choose a model", "❯ model   [2J", "nothing matches", guide]
+    after_delete = ["⎿ Choose a model", "❯ model ", "  ❯ model/alpha · Alpha",
+                    "    model/beta · Beta", "    model/gamma · Gamma",
+                    "    model/delta · Delta", guide]
+    after_down = ["⎿ Choose a model", "❯ model ", "    model/alpha · Alpha",
+                  "  ❯ model/beta · Beta", "    model/gamma · Gamma",
+                  "    model/delta · Delta", guide]
+    for screen in (after_paste, after_delete, after_down):
+        assert accepted(screen) == screen
+
+    # Only the unused rows below the screen are dropped.
+    rows = rows_for(menu("model/alpha") + [""])
+    assert current_screen(rows, held) == menu("model/alpha")
+
+    for screen in (menu("model/alpha"), after_paste, after_delete, after_down):
+        for bad in ([""] + screen, screen[:2] + [""] + screen[2:]):
+            rows = rows_for(bad)
+            current = current_screen(rows, held)
+            assert rows == held + current + [""] * (len(rows) - len(held) - len(current)), rows
+            assert current == bad, current
+            assert current != screen, current
+            if bad[0] == "":
+                assert not (current and current[0] == "⎿ Choose a model"
+                            and any("↑↓ to choose" in line for line in current)), current
+            else:
+                assert current[0] == "⎿ Choose a model", current
+                assert any("↑↓ to choose" in line for line in current), current
+                try:
+                    assert_menu(current, "model/alpha")
+                except AssertionError:
+                    pass
+                else:
+                    raise AssertionError(current)
+
+
+def drive(size, keys, argv, env_extra=None, entry=(), models=None):
+    """Run a live conversation in a PTY and return its replayable output."""
+    with tempfile.TemporaryDirectory() as tmp:
+        home = Path(tmp) / ".comide"
+        home.mkdir()
+        if entry:
+            (home / "history").write_text("".join(json.dumps(item) + "\n" for item in entry))
+        if models is not None:
+            (Path(tmp) / ".awamoride" / "agent").mkdir(parents=True)
+            (Path(tmp) / ".awamoride" / "agent" / "models.json").write_text(json.dumps(models))
+        env = dict(os.environ, HOME=tmp, PTY_SIZE=size, LOCAL_API_KEY="none",
+                   LOCAL_BASE_URL="http://127.0.0.1:9/v1", COMIDE_SEARXNG_URL="http://127.0.0.1:9")
+        if env_extra:
+            env.update(env_extra)
+        raw = subprocess.check_output([
+            sys.executable, Path(__file__).with_name("pty-drive.py").resolve(), "7", keys,
+            "--", *argv,
+        ], cwd=tmp, env=env).decode()
+        return replay_tokens(raw)
+
+
+def resize_screen(log, chunks, width, height):
+    """Feed the pre-resize output, resize the screen, then feed what follows. Returns the
+    screen and the rows held above the cursor after the resize (the log, the clipped
+    banner, and any old frame rows left above the cursor)."""
+    screen = Screen(80, 24)
+    if log:
+        screen.feed("\r\n".join(log) + "\r\n")
+    screen.feed(chunks[0])
+    screen.resize(width, height)
+    held = screen.history + screen.rows[:screen.y]
+    screen.feed(chunks[1])
+    return screen, held
+
+
+def feed_frames(data, width, height, log=()):
+    """Feed a recording frame by frame, returning the screen and each snapshot."""
+    screen = Screen(width, height)
+    if log:
+        screen.feed("\r\n".join(log) + "\r\n")
+    snapshots = []
+    frames = data.split("\x1b[?7h")
+    for frame in frames[:-1]:
+        screen.feed(frame + "\x1b[?7h")
+        snapshots.append(screen.history + screen.rows)
+    screen.feed(frames[-1])
+    return screen, snapshots
+
+
+def pick_exit_after_resize():
+    log = [f"conversation {i}" for i in range(8)]
+    keys = "/model\r@1,RESIZE=35x20@2,\x1b@2.5"
+    data = drive("80x24", keys, [sys.argv[1], "--yes", "--model", "local:stand-in"])
+    chunks = data.split("\x00RESIZE\x00")
+    assert len(chunks) == 2, repr(data[-200:])
+    screen, held = resize_screen(log, chunks, 35, 20)
+    check_held(held, log)
+    rows = screen.history + screen.rows
+    current = current_screen(rows, held)
+    assert any("⎿ Choose a model declined" in row for row in current), current
+    assert sum("↑↓ to choose" in row for row in rows) == 0, rows
+
+
+def permission_exit_after_resize():
+    log = [f"conversation {i}" for i in range(8)]
+    with tempfile.TemporaryDirectory() as tmp:
+        fake = Path(tmp)
+        (fake / "reply-1.json").write_text(json.dumps({"content": json.dumps({
+            "analysis": "run a command", "plan": "p",
+            "commands": [{"command": "echo from fake", "wait_s": 1}], "task_complete": False,
+        })}))
+        (fake / "reply-2.json").write_text(json.dumps({"content": json.dumps({
+            "analysis": "done", "plan": "p", "commands": [], "task_complete": True,
+        })}))
+        keys = "do it\r@1,RESIZE=35x20@2,\x1b@2.5"
+        data = drive("80x24", keys, [sys.argv[1], "--model", "local:stand-in"],
+                     {"COMIDE_FAKE": str(fake)})
+        chunks = data.split("\x00RESIZE\x00")
+        assert len(chunks) == 2, repr(data[-200:])
+        screen, held = resize_screen(log, chunks, 35, 20)
+        check_held(held, log)
+        rows = screen.history + screen.rows
+        current = current_screen(rows, held)
+        assert any("⎿ Run this command? declined" in row for row in current), current
+        assert sum("↑↓ to choose" in row for row in rows) == 0, rows
+
+
+def check_exit_after_resize():
+    log = [f"conversation {i}" for i in range(8)]
+
+    def say(commands, done=False, analysis="a"):
+        return {"content": json.dumps({"analysis": analysis, "plan": "p",
+                                        "commands": commands, "task_complete": done})}
+
+    endings = [("\r", "Yes", True),
+               ("2", "Yes, and stop asking this session", False),
+               ("3", "No, and tell comide", False),
+               ("\x1b", "declined", True)]
+    for key, expected, keeps_question in endings:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp)
+            replies = [
+                say([{"command": "echo test"}]),
+                say([{"tool": "write", "args": {"path": "changed.txt", "content": "x"}}]),
+                say([], True, "Changed the file."),
+                say([], True, "Done."),
+            ]
+            for i, reply in enumerate(replies, 1):
+                (fake / f"reply-{i}.json").write_text(json.dumps(reply))
+            keys = "do it\r@1,\r@1.8,RESIZE=35x20@4," + key + "@4.5"
+            if key == "3":
+                keys += ",\x1b@5.2"
+            data = drive("80x24", keys, [sys.argv[1], "--model", "local:stand-in"],
+                         {"COMIDE_FAKE": str(fake)})
+            chunks = data.split("\x00RESIZE\x00")
+            assert len(chunks) == 2, repr(data[-200:])
+            assert "Run this command to check the change?" in chunks[0], chunks[0][-500:]
+            screen, held = resize_screen(log, chunks, 35, 20)
+            check_held(held, log)
+            rows = screen.history + screen.rows
+            current = current_screen(rows, held)
+            assert any(expected in row for row in current), current
+            if keeps_question:
+                assert any("Run this command to" in row and expected in row for row in current), current
+            assert sum("↑↓ to choose" in row for row in rows) == 0, rows
+            assert not any(row.strip().startswith(("❯ 1. Yes", "2. Yes, and stop",
+                                                    "3. No, and tell")) for row in current), current
+
+
+def pick_navigation():
+    log = [f"conversation {i}" for i in range(8)]
+    keys = "/model\r@1," + ",".join(["\x1b[B@1.5"] * 10) + ",\x1b@2"
+    data = drive("80x24", keys, [sys.argv[1], "--yes", "--model", "local:stand-in"], models=MODELS)
+    _, snapshots = feed_frames(data, 80, 24, log)
+    first = next(rows for rows in snapshots if "⎿ Choose a model" in rows)
+    held = check_held(held_before(first, "⎿ Choose a model"), log)
+    menu = []
+    for rows in snapshots:
+        if rows[:len(held)] != held:
+            continue
+        current = current_screen(rows, held)
+        assert rows == held + current + [""] * (len(rows) - len(held) - len(current)), rows
+        if current and current[0] == "⎿ Choose a model" and any("↑↓ to choose" in line for line in current):
+            menu.append(current)
+    assert len(menu) == 11, snapshots
+    expected = ["local:stand-in", "model/alpha", "model/beta", "model/gamma", "model/delta",
+                "local:stand-in", "model/alpha", "model/beta", "model/gamma", "model/delta", "local:stand-in"]
+    for i, selected in enumerate(expected):
+        assert_menu(menu[i], selected)
+
+
+def thinking_navigation():
+    log = [f"conversation {i}" for i in range(8)]
+    keys = "/thinking\r@1," + "\x1b[B" * 10 + "@2.5,\x1b@3"
+    data = drive("80x24", keys, [sys.argv[1], "--yes", "--model", "local:stand-in"])
+    screen, snapshots = feed_frames(data, 80, 24, log)
+    first = next(rows for rows in snapshots if "⎿ Choose a thinking level" in rows)
+    held = check_held(held_before(first, "⎿ Choose a thinking level"), log)
+    menu = []
+    for rows in snapshots:
+        if rows[:len(held)] != held:
+            continue
+        current = current_screen(rows, held)
+        if current and any("↑↓ to choose" in line for line in current):
+            menu.append(current)
+    assert menu, snapshots
+    for current in menu:
+        assert sum("⎿ Choose a thinking level" in line for line in current) == 1, current
+        assert sum("↑↓ to choose" in line for line in current) == 1, current
+    assert any("⎿ Choose a thinking level declined" in row for row in screen.history + screen.rows), screen.rows
+
+
+def permission_navigation():
+    log = [f"conversation {i}" for i in range(8)]
+    with tempfile.TemporaryDirectory() as tmp:
+        fake = Path(tmp)
+        (fake / "reply-1.json").write_text(json.dumps({"content": json.dumps({
+            "analysis": "run a command", "plan": "p",
+            "commands": [{"command": "echo from fake", "wait_s": 1}], "task_complete": False,
+        })}))
+        (fake / "reply-2.json").write_text(json.dumps({"content": json.dumps({
+            "analysis": "done", "plan": "p", "commands": [], "task_complete": True,
+        })}))
+        keys = "do it\r@1," + "\x1b[B" * 10 + "@2.5,\x1b@3"
+        data = drive("80x24", keys, [sys.argv[1], "--model", "local:stand-in"],
+                     {"COMIDE_FAKE": str(fake)})
+    screen, snapshots = feed_frames(data, 80, 24, log)
+    first = next(rows for rows in snapshots if "⎿ Run this command?" in rows)
+    held = check_held(held_before(first, "⎿ Run this command?"), log)
+    menu = []
+    for rows in snapshots:
+        if rows[:len(held)] != held:
+            continue
+        current = current_screen(rows, held)
+        if current and any("↑↓ to choose" in line for line in current):
+            menu.append(current)
+    assert menu, snapshots
+    for current in menu:
+        assert sum("⎿ Run this command?" in line for line in current) == 1, current
+        assert sum("↑↓ to choose" in line for line in current) == 1, current
+    assert any("Not run" in row or "declined" in row for row in screen.history + screen.rows), screen.rows
+
+
+def pick_resize_after_resize():
+    log = [f"conversation {i}" for i in range(8)]
+    keys = "/model\r@1,RESIZE=35x20@2,\x1b[B@2.5,\x1b[B@3,\x1b@3.5"
+    data = drive("80x24", keys, [sys.argv[1], "--yes", "--model", "local:stand-in"], models=MODELS)
+    chunks = data.split("\x00RESIZE\x00")
+    assert len(chunks) == 2, repr(data[-200:])
+    screen = Screen(80, 24)
+    screen.feed("\r\n".join(log) + "\r\n")
+    screen.feed(chunks[0])
+    screen.resize(35, 20)
+    held = check_held(screen.history + screen.rows[:screen.y], log)
+    snapshots = []
+    frames = chunks[1].split("\x1b[?7h")
+    for frame in frames[:-1]:
+        screen.feed(frame + "\x1b[?7h")
+        snapshots.append(screen.history + screen.rows)
+    if frames[-1]:
+        screen.feed(frames[-1])
+        snapshots.append(screen.history + screen.rows)
+    menu = []
+    for rows in snapshots:
+        current = current_screen(rows, held)
+        assert rows == held + current + [""] * (len(rows) - len(held) - len(current)), rows
+        if current and current[0] == "⎿ Choose a model" and any("↑↓ to choose" in line for line in current):
+            menu.append(current)
+    assert len(menu) == 2, snapshots
+    assert_menu(menu[0], "model/alpha")
+    assert_menu(menu[1], "model/beta")
+    assert any("⎿ Choose a model declined" in row for row in screen.history + screen.rows), screen.rows
+
+
+def pick_paste():
+    log = [f"conversation {i}" for i in range(8)]
+    paste = "\x1b[200~model\r\n\x1b[2J\x1b[201~"
+    keys = "/model\r@1," + paste + "@1.5," + "\x7f" * 5 + "@2,\x1b[B@2.5,\x1b@3"
+    data = drive("80x24", keys, [sys.argv[1], "--yes", "--model", "local:stand-in"], models=MODELS)
+    # The pasted clear sequence is text, not a screen erase: it is never written out.
+    assert "\x1b[2J" not in data, "the pasted clear sequence was sent to the screen"
+    screen, snapshots = feed_frames(data, 80, 24, log)
+    first = next(rows for rows in snapshots if "⎿ Choose a model" in rows)
+    held = check_held(held_before(first, "⎿ Choose a model"), log)
+    menus = []
+    for rows in snapshots:
+        if rows[:len(held)] != held:
+            continue
+        current = current_screen(rows, held)
+        assert rows == held + current + [""] * (len(rows) - len(held) - len(current)), rows
+        if current and current[0] == "⎿ Choose a model" and any("↑↓ to choose" in line for line in current):
+            menus.append(current)
+    guide = "↑↓ to choose · enter: this conversation · ctrl+s: save as default · esc: cancel"
+    after_paste = [
+        "⎿ Choose a model",
+        "❯ model   [2J",
+        "nothing matches",
+        guide,
+    ]
+    after_delete = [
+        "⎿ Choose a model",
+        "❯ model ",
+        "  ❯ model/alpha · Alpha",
+        "    model/beta · Beta",
+        "    model/gamma · Gamma",
+        "    model/delta · Delta",
+        guide,
+    ]
+    after_down = [
+        "⎿ Choose a model",
+        "❯ model ",
+        "    model/alpha · Alpha",
+        "  ❯ model/beta · Beta",
+        "    model/gamma · Gamma",
+        "    model/delta · Delta",
+        guide,
+    ]
+    at_paste = next(i for i, current in enumerate(menus) if current == after_paste)
+    at_delete = next(i for i in range(at_paste + 1, len(menus)) if menus[i] == after_delete)
+    at_down = next(i for i in range(at_delete + 1, len(menus)) if menus[i] == after_down)
+    assert at_paste < at_delete < at_down, menus
+    assert any("⎿ Choose a model declined" in row for row in screen.history + screen.rows), screen.rows
 
 
 def replay(size, entry, keys, log=()):
@@ -318,6 +741,7 @@ def capped():
 
 
 if __name__ == "__main__":
+    screen_position()
     narrow()
     resized(False)
     resized(True)
@@ -334,3 +758,11 @@ if __name__ == "__main__":
     slash_close_and_history()
     slash_history_walk()
     slash_short_terminal()
+    pick_navigation()
+    pick_resize_after_resize()
+    pick_exit_after_resize()
+    pick_paste()
+    thinking_navigation()
+    permission_navigation()
+    permission_exit_after_resize()
+    check_exit_after_resize()

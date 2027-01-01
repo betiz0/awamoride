@@ -78,13 +78,6 @@ fn frame(u: ui.Ui, height: Int, e: Ed, placeholder: String, status: String, comm
 
 // ---- drawing ---------------------------------------------------------------------------
 
-// Redraws a frame over the last one. `above` is how many lines the cursor sits below the
-// top of what was drawn last time.
-fn drawing(above: Int, f: Frame) -> String = {
-  let back = if above > 0 then "\u{1b}[" + int.to_string(above) + "A" else ""
-  paint(back + "\r\u{1b}[J", f)
-}
-
 fn paint(prefix: String, f: Frame) -> String = {
   let up = list.len(f.lines) - 1 - f.line
   ("\u{1b}[?25l" + prefix + list.join(f.lines, "\n")
@@ -92,9 +85,10 @@ fn paint(prefix: String, f: Frame) -> String = {
     + (if f.col > 0 then "\u{1b}[" + int.to_string(f.col) + "C" else "") + "\u{1b}[?25h")
 }
 
-// Takes the frame off the screen, leaving the cursor where it began.
-effect fn erase(above: Int) -> Unit =
-  io.print((if above > 0 then "\u{1b}[" + int.to_string(above) + "A" else "") + "\r\u{1b}[J")
+// The common output for every dynamic frame: wrapping stays off only while the frame
+// is being drawn, and the cursor is restored by `paint` afterwards.
+fn repaint(prefix: String, f: Frame) -> String =
+  "\u{1b}[?7l" + paint(prefix, f) + "\u{1b}[?7h"
 
 // What was sent, left in the scrollback the way Claude Code leaves it.
 fn echo(u: ui.Ui, s: String) -> String = {
@@ -265,18 +259,23 @@ fn wipe(position: Position, rows: Int, cols: Int) -> String = {
   }
 }
 
-// The box drawn again after a key that did not end the prompt. Ctrl+L clears the screen
-// first; an armed Ctrl+C says so in the status line.
+// Draw one frame with the same current size that built it. Callers get that size once
+// from `input_size`; doing it here as well would let a resize land between the frame
+// and its erase. Ctrl+L clears the screen first, so there is no previous frame to wipe.
 // The last draw owns (width, cursor offset, line count), independently of edits.
-effect fn redrawn(u: ui.Ui, position: Position, b: Box, k: term.Key, placeholder: String, status: String, commands: List[Command]) -> (Position, Bool) = {
-  let clear = k.kind == "ctrl" and k.text == "l"
+effect fn redraw_frame(position: Position, f: Frame, height: Int, width: Int, clear: Bool) -> (Position, Bool) = {
   if clear then io.print("\u{1b}[2J\u{1b}[H")
-  let shown_status = if b.armed then "press Ctrl+C again to leave" else status
-  let (height, width) = term.input_size()!
-  let f = frame(ui.Ui { color: u.color, width: int.min(160, width) }, height, b.ed, placeholder, shown_status, if b.shut then [] else commands, b.pick)
   let prefix = if clear then "" else wipe(position, height, width)
-  io.print("\u{1b}[?7l" + paint(prefix, f) + "\u{1b}[?7h")
+  io.print(repaint(prefix, f))
   ((width, f.line, list.len(f.lines)), f.listed)
+}
+
+// The box drawn again after a key that did not end the prompt.
+effect fn redrawn(u: ui.Ui, position: Position, b: Box, k: term.Key, placeholder: String, status: String, commands: List[Command]) -> (Position, Bool) = {
+  let (height, width) = term.input_size()!
+  let shown_status = if b.armed then "press Ctrl+C again to leave" else status
+  let f = frame(ui.Ui { color: u.color, width: int.min(160, width) }, height, b.ed, placeholder, shown_status, if b.shut then [] else commands, b.pick)
+  redraw_frame(position, f, height, width, k.kind == "ctrl" and k.text == "l")!
 }
 
 fn with_ed(b: Box, e: textbox.Ed, commands: List[Command]) -> Box = {
@@ -384,24 +383,42 @@ fn on_ctrl(b: Box, letter: String, commands: List[Command]) -> (Box, Prompted?) 
 
 // ---- choosing one of a few --------------------------------------------------------------
 
+// The result after a menu or list is erased. The value being reported is measured and
+// fitted first, so a long question is cut instead of the answer; the rest of the width
+// holds the mark, the question and the gap. Each plain part is measured and fitted before
+// it is decorated: the mark and the answer stay dim, the title stays bold.
+fn result_line(u: ui.Ui, title: String, detail: String, width: Int) -> String = {
+  let answer = textbox.single_line(detail)
+  let shown_detail = fit_text(answer, int.min(ui.columns(answer), width))
+  let rest = int.max(0, width - ui.columns(shown_detail))
+  let mark = if ui.columns("  ⎿ ") <= rest then "  ⎿ " else ""
+  let room = int.max(0, rest - ui.columns(mark))
+  let gap = if shown_detail != "" and room > 0 then 1 else 0
+  let shown_title = fit_text(textbox.single_line(title), int.max(0, room - gap))
+  let sep = if gap > 0 and shown_title != "" then " " else ""
+  ui.dim(u, mark) + ui.bold(u, shown_title) + sep + ui.dim(u, shown_detail)
+}
+
 // A menu under a question: ↑ ↓ and Enter, or the number. Esc and Ctrl+C choose none,
 // which is -1. The choice stays on the screen as one line.
 effect fn choose(u: ui.Ui, question: String, options: List[String]) -> Int = {
   var sel = 0
   var picked: Int? = none
-  var above = 0
+  var position = (0, 0, 0)
   while option.is_none(picked) {
-    let lines = menu(u, question, options, sel)
-    io.print(drawing(above, Frame { lines: lines, line: list.len(lines) - 1, col: 0 }))
-    above = list.len(lines) - 1
+    let (height, width) = term.input_size()!
+    let f = menu_frame(u, question, options, sel, height, width)
+    let drawn = redraw_frame(position, f, height, width, false)!
+    position = drawn.0
     let k = next_key()!
     let (s, p) = menu_key(k, sel, list.len(options))
     sel = s
     picked = p
   }
   let p = picked ?? -1
-  erase(above)!
-  println("  " + ui.dim(u, "⎿ ") + ui.bold(u, question) + " " + ui.dim(u, if p < 0 then "declined" else list.get(options, p) ?? ""))
+  let (height, width) = term.input_size()!
+  io.print(wipe(position, height, width))
+  println(result_line(u, question, if p < 0 then "declined" else list.get(options, p) ?? "", width))
   p
 }
 
@@ -411,14 +428,49 @@ effect fn next_key() -> term.Key = {
   k
 }
 
-fn menu(u: ui.Ui, question: String, options: List[String], sel: Int) -> List[String] = {
-  var lines = ["  " + ui.dim(u, "⎿ ") + ui.bold(u, question)]
-  var i = 0
-  for o in options {
-    list.push(lines, (if i == sel then "   " + ui.cyan(u, "❯ " + int.to_string(i + 1) + ". " + o) else "     " + ui.dim(u, int.to_string(i + 1) + ".") + " " + o))
-    i = i + 1
+// A line whose fixed prefix is part of the fitting, so even a narrow terminal has no
+// hidden overflow. The selected row uses the same shape at every terminal height.
+fn fit_text(text: String, width: Int) -> String = if width > 0 then ui.fit(text, width) else ""
+
+fn menu_row(u: ui.Ui, index: Int, text: String, selected: Bool, width: Int) -> String = {
+  let lead = if selected then "❯ " else "  "
+  let mark = if ui.columns(lead) <= width then lead else ""
+  let room = int.max(0, width - ui.columns(mark))
+  let shown_number = fit_text(int.to_string(index + 1) + ".", room)
+  let gap = if ui.columns(shown_number) < room then " " else ""
+  let shown_body = fit_text(textbox.single_line(text), int.max(0, room - ui.columns(shown_number) - ui.columns(gap)))
+  if selected then ui.cyan(u, mark + shown_number + gap + shown_body)
+  else mark + ui.dim(u, shown_number) + gap + shown_body
+}
+
+// The question line both menus show above their rows: the mark stays dim, the title
+// stays bold, and each part is measured before either of them is decorated.
+fn ask(u: ui.Ui, question: String, width: Int) -> String = {
+  let mark = if ui.columns("⎿ ") <= width then "⎿ " else ""
+  let room = int.max(0, width - ui.columns(mark))
+  ui.dim(u, mark) + ui.bold(u, fit_text(textbox.single_line(question), room))
+}
+
+// A menu frame bounded by the current terminal, not just by its natural number of rows.
+// At one or two rows the selected row wins over the question; at three or more the
+// question and guide keep their usual places and the options use the existing window.
+fn menu_frame(u: ui.Ui, question: String, options: List[String], sel: Int, height: Int, width: Int) -> Frame = {
+  let title = ask(u, question, width)
+  let guide = ui.dim(u, fit_text(textbox.single_line("↑↓ to choose · enter to confirm · esc to decline"), width))
+  let chosen_line = menu_row(u, sel, list.get(options, sel) ?? "", true, width)
+  if height <= 1 then Frame { lines: [chosen_line], line: 0, col: 0 }
+  else if height == 2 then Frame { lines: [title, chosen_line], line: 1, col: 0 }
+  else {
+    let room = int.max(1, height - 2)
+    let start = window_start(sel, room, list.len(options))
+    var lines = [title]
+    var i = start
+    for o in list.take(list.drop(options, start), room) {
+      list.push(lines, menu_row(u, i, o, i == sel, width))
+      i = i + 1
+    }
+    Frame { lines: lines + [guide], line: sel - start + 1, col: 0 }
   }
-  lines + ["  " + ui.dim(u, "↑↓ to choose · enter to confirm · esc to decline")]
 }
 
 // A key at the menu: the selection after it, and the choice if it made one (-1: none).
@@ -505,44 +557,78 @@ fn pick_key(k: term.Key, p: Pick) -> (Pick, Picked?) = {
   else (p, none)
 }
 
-fn pick_lines(u: ui.Ui, title: String, p: Pick, room: Int) -> List[String] = {
+// A list frame whose row window always contains the selection. A three-row terminal
+// keeps the question, search and selection but drops the guide; a one-row terminal
+// shows only the selected row or the empty-search message.
+fn pick_row(u: ui.Ui, row: (Int, Row), sel: Int, width: Int) -> String = {
+  let r = row.1
+  let lead = if not r.enabled then "  ×" else if row.0 == sel then "  ❯ " else "    "
+  let prefix = if ui.columns(lead) <= width then lead else ""
+  let room = width - ui.columns(prefix)
+  let label = textbox.single_line(r.label)
+  let note = textbox.single_line(r.note)
+  let gap = if note == "" then "" else "  "
+  let shown_label = fit_text(label, room)
+  let note_room = if note == "" then 0 else int.max(0, room - ui.columns(shown_label) - ui.columns(gap))
+  let shown_note = if note_room > 0 then fit_text(note, note_room) else ""
+  let shown_note_part = if shown_note == "" then "" else gap + ui.dim(u, shown_note)
+  let shown = shown_label + shown_note_part
+  if not r.enabled then ui.dim(u, prefix) + ui.dim(u, shown)
+  else if row.0 == sel then ui.cyan(u, prefix) + ui.cyan(u, shown)
+  else prefix + shown
+}
+
+fn pick_frame(u: ui.Ui, title: String, p: Pick, height: Int, width: Int) -> Frame = {
   let rows = rows_of(p.items, p.written)
-  var lines = ["  " + ui.dim(u, "⎿ ") + ui.bold(u, title)]
-  list.push(lines, "  " + ui.cyan(u, "❯ ") + p.written + (if p.written == "" then ui.dim(u, "type to filter") else ""))
-  for row in window_of(rows, p.sel, room) {
-    let r = row.1
-    let arrow = if not r.enabled then ui.dim(u, "  ×") else if row.0 == p.sel then ui.cyan(u, "❯ ") else "  "
-    let shown = ui.fit(r.label + (if r.note == "" then "" else "  " + ui.dim(u, r.note)), u.width - 6)
-    list.push(lines, "  " + arrow + (if not r.enabled then ui.dim(u, shown) else if row.0 == p.sel then ui.cyan(u, shown) else shown))
+  let question = ask(u, title, width)
+  let mark = if ui.columns("❯ ") <= width then "❯ " else ""
+  let typed = if p.written == "" then "type to filter" else textbox.single_line(p.written)
+  let search_room = int.max(0, width - ui.columns(mark))
+  let shown_typed = fit_text(typed, search_room)
+  let search = (if mark == "" then "" else ui.cyan(u, mark))
+    + (if p.written == "" then ui.dim(u, shown_typed) else shown_typed)
+  let selected = match list.get(window_of(rows, p.sel, 1), 0) {
+    some(row) => [pick_row(u, row, p.sel, width)],
+    none => [],
   }
-  if list.is_empty(rows) then list.push(lines, "  " + ui.dim(u, "nothing matches"))
-  list.push(lines, "  " + ui.dim(u, "↑↓ to choose · enter: this conversation · ctrl+s: save as default · esc: cancel"))
-  lines
+  let empty = [ui.dim(u, fit_text(textbox.single_line("nothing matches"), width))]
+  if height <= 1 then Frame { lines: if list.is_empty(rows) then empty else selected, line: 0, col: 0 }
+  else if height == 2 then Frame {
+    lines: [question] + (if list.is_empty(rows) then empty else selected), line: 1, col: 0,
+  }
+  else {
+    let room = height - 3
+    let visible = window_of(rows, p.sel, room)
+    let start = match list.get(visible, 0) { some(row) => row.0, none => p.sel }
+    var lines = [question, search]
+    for row in visible { list.push(lines, pick_row(u, row, p.sel, width)) }
+    if list.is_empty(rows) then list.push(lines, list.first(empty) ?? "")
+    Frame { lines: if height >= 4 then lines + [ui.dim(u, fit_text(textbox.single_line("↑↓ to choose · enter: this conversation · ctrl+s: save as default · esc: cancel"), width))] else lines,
+      line: if list.is_empty(rows) then 2 else 2 + p.sel - start, col: 0 }
+  }
 }
 
 // A filterable list under a question. Enter chooses for this conversation, Ctrl+S also
 // saves the choice as the default, and Esc or Ctrl+C declines.
 effect fn pick(u: ui.Ui, title: String, items: List[Item]) -> Picked = {
-  let (lines, _) = term.size()!
-  // An unset terminal size comes back as 0, not as the 24 rows term.size means.
-  let room = int.max(3, (if lines <= 0 then 24 else lines) - 6)
   var p = Pick { items: items, written: "", sel: 0 }
   var got: Picked? = none
-  var above = 0
+  var position = (0, 0, 0)
   while option.is_none(got) {
-    let frame_lines = pick_lines(u, title, p, room)
-    io.print(drawing(above, Frame { lines: frame_lines, line: list.len(frame_lines) - 1, col: 0 }))
-    above = list.len(frame_lines) - 1
+    let (height, width) = term.input_size()!
+    let f = pick_frame(u, title, p, height, width)
+    let drawn = redraw_frame(position, f, height, width, false)!
+    position = drawn.0
     let (next, done) = pick_key(next_key()!, p)
     p = next
     got = done
   }
   let result = got ?? Picked { kind: "esc", at: -1 }
-  erase(above)!
-  println("  " + ui.dim(u, "⎿ ") + ui.bold(u, title) + " " + ui.dim(u,
-    if result.kind == "esc" then "declined"
+  let (height, width) = term.input_size()!
+  io.print(wipe(position, height, width))
+  println(result_line(u, title, if result.kind == "esc" then "declined"
     else if result.at < 0 then ""
-    else (list.get(items, result.at) ?? empty_item()).label))
+    else (list.get(items, result.at) ?? empty_item()).label, width))
   result
 }
 
