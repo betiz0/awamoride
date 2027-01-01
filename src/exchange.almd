@@ -12,7 +12,12 @@ import json
 type Call = { id: String, name: String, arguments: String }
 
 type Reply = { content: String, reasoning: String, calls: List[Call], finish: String,
-  usd: Float, input: Int, cached: Int, output: Int }
+  usd: Float, input: Int, cached: Int, output: Int, cache_written: Int = 0 }
+
+// How much a call sent in all, which is how long the conversation is. Every provider's count
+// comes with what its cache held, and what it put there, taken out of `input`: on a long
+// conversation that is nearly all of it.
+fn whole_input(input: Int, cached: Int, cache_written: Int) -> Int = input + cached + cache_written
 
 fn message(role: String, content: String) -> Value = value.object([("role", value.string(role)), ("content", value.string(content))])
 

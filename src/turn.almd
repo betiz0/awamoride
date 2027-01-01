@@ -119,8 +119,8 @@ effect fn worked(opts: options.Options, setup: toolkit.Setup, s: options.Session
 // The conversation has outgrown the model: a note takes its place (handover.almd). If the
 // note cannot be written the turn goes on as it was, and is not asked again until the
 // conversation has grown by another call.
-effect fn handed_over(opts: options.Options, setup: toolkit.Setup, s: options.Session, read: registry.Read, t: Turn) -> Turn =
-  match handover.written(read, opts.model, opts.effort, setup.scratch, t.messages, t.request, t.aim,
+effect fn handed_over(opts: options.Options, setup: toolkit.Setup, s: options.Session, read: registry.Read, tool_defs: List[Value], t: Turn) -> Turn =
+  match handover.written(read, opts.model, opts.effort, setup.scratch, t.messages, tool_defs, t.request, t.aim,
     handover.reach_of(setup.door_url, setup.runner, opts.read_only, s.plan)) {
     err(e) => {
       options.show(opts, "\n" + ui.note_line(opts.ui, "the conversation is long, and a note could not be written in its place: " + string.take(e.why, 200)))!
@@ -128,10 +128,10 @@ effect fn handed_over(opts: options.Options, setup: toolkit.Setup, s: options.Se
     },
     ok(n) => {
       options.show(opts, "\n" + ui.note_line(opts.ui, "the conversation was long; a note now stands in its place (" + int.to_string(n.before / 1000) + "k → "
-        + int.to_string(n.after / 1000) + "k characters, " + convo.usd(n.cost_usd) + "); what it replaced is in " + n.kept_at))!
-      // The question about the goal went with the conversation it was in: the model has
-      // not been asked, as far as the note it now reads can tell.
-      { ...t, messages: n.messages, cost: t.cost + n.cost_usd, last_in: 0, aim_asked: false }
+        + int.to_string(n.after / 1000) + "k characters, " + convo.usd(n.cost_usd) + ")" + handover.kept_line(n) + "; what it replaced is in " + n.kept_at))!
+      // Where the question about the goal went with the conversation it was in, the model
+      // has not been asked, as far as what it now reads can tell.
+      { ...t, messages: n.messages, cost: t.cost + n.cost_usd, last_in: 0, aim_asked: t.aim_asked and handover.still_there(n, goal.asked(t.aim)) }
     },
   }
 
@@ -161,7 +161,7 @@ effect fn step(opts: options.Options, setup: toolkit.Setup, s: options.Session, 
     }
     let history = handover.has_history(t.messages)
     let t2 = if needs_note(t.messages, tool_defs, too_long, t.last_in, defined, windowed, history) then
-      handed_over(opts, setup, s, read, t)! else t
+      handed_over(opts, setup, s, read, tool_defs, t)! else t
     let step = s.steps + t2.steps + 1
     match waiting.call_model(opts, setup.scratch, read, t2.messages, tool_defs, step, 0, false) {
       err(e) => {
@@ -176,7 +176,7 @@ effect fn step(opts: options.Options, setup: toolkit.Setup, s: options.Session, 
         // Cumulative step and the history's ids keep every filled id unique (C-1, C-20).
         let calls = convo.with_ids(r.calls, step, exchange.used_ids(t2.messages))
         let spent = said({ ...t2, cost: t2.cost + r.cost_usd, tin: t2.tin + r.input_tokens, tcached: t2.tcached + r.cached_tokens,
-          tout: t2.tout + r.output_tokens, last_in: r.input_tokens, effort: r.effort,
+          tout: t2.tout + r.output_tokens, last_in: exchange.whole_input(r.input_tokens, r.cached_tokens, r.cache_written), effort: r.effort,
           effort_model: opts.model }, convo.assistant_message(r.content, calls))
         let next = if list.is_empty(calls) then answered(opts, setup, spent, h)! else acted(opts, setup, spent, h, calls)!
         record_cost(s.cost + next.cost)!

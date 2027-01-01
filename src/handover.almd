@@ -17,8 +17,13 @@
 // they were: the request being worked on and what was said since, whole, and what was said
 // before it, up to a limit, the newest first to be kept.
 //
-// What is lost is real. Exact tool output is gone, and the model has to look again at
-// what it needs; the note says so. What the note replaced is written to two files in the
+// The latest steps stay after the note as they were, each a reply of the model's with its
+// results, up to a share of the threshold: what was just read need not be read again. When the
+// last step alone is too long its long results are cut, and when even that does not do, or the
+// conversation is short, nothing but the note stays.
+//
+// What is lost is real. Exact tool output from before those steps is gone, and the model has
+// to look again at what it needs; the note says so. What the note replaced is written to two files in the
 // run's scratch directory before it goes: the messages as JSON, which the person is told of,
 // and a text that grep can search, which the model is told of where its terminal can read it.
 // The kept session and the transcript hold the conversation as it is after the note.
@@ -26,6 +31,7 @@
 import env
 import fs
 import json
+import self.direct
 import self.exchange
 import self.model
 import self.registry
@@ -52,6 +58,14 @@ let ARGUMENT_CHARS = 300
 let WORDS_CHARS = 12000
 let WORDS_SHARE = 8
 let ONE_MESSAGE_CHARS = 4000
+
+// The latest steps kept as they were after the note, in estimated tokens (direct.estimate_tokens):
+// at most this many, and this share of the threshold; under the least, none are.
+let KEEP_TOKENS = 20000
+let KEEP_SHARE = 6
+let KEEP_LEAST = 1000
+// The least of a cut result worth keeping, in characters: what the writer is shown of one.
+let CUT_LEAST_CHARS = 1500
 
 let WRITER = """
 Write the hand-over note for the coding session below. The same assistant will continue from your note alone, with the same project and tools. Do not continue the session or answer anything in it.
@@ -99,6 +113,8 @@ let INDENT = "\n  "
 
 fn set_in(s: String) -> String = string.replace(s, "\n", INDENT)
 
+fn count_of(s: String, part: String) -> Int = list.len(string.split(s, part)) - 1
+
 // The two ends of a text, set in already, that is longer than both together.
 fn ends_of(s: String, head: Int, tail: Int) -> String = {
   let n = string.len(s)
@@ -117,20 +133,22 @@ fn call_text(c: Value, whole: Bool) -> String = {
 }
 
 // `text` without what was said while comide worked, which exchange.with_told put at its end
-// and `said` ends with.
-fn without_told(text: String, said: List[String]) -> String = {
-  var out = text
+// and `said` ends with; and the words of `said` that are in what is left.
+fn apart(text: String, said: List[String]) -> (String, List[String]) = {
+  var out = (text, said)
   var i = 0
   var found = false
   while i < list.len(said) and not found {
     match string.strip_suffix(text, exchange.told_text(list.drop(said, i))) {
-      some(rest) => { out = string.trim_end(rest); found = true },
+      some(rest) => { out = (string.trim_end(rest), list.take(said, i)); found = true },
       none => (),
     }
     i = i + 1
   }
   out
 }
+
+fn without_told(text: String, said: List[String]) -> String = apart(text, said).0
 
 // What comide added to a request: the text without the line the person typed, where that
 // stands in it as a paragraph of its own. A /command's text does not hold the line typed.
@@ -220,12 +238,14 @@ fn words_room(limit: Int) -> Int = int.min(WORDS_CHARS, limit / WORDS_SHARE)
 
 let CUT_MARK = "\n[… part of this message was cut to make room …]\n"
 
-// A message cut to its two ends. The mark is not counted, so one cut already, by an earlier
+// A text cut to its two ends. The mark is not counted, so one cut already, by an earlier
 // note, is not cut again for the length of its mark.
-fn cut_to(w: String, n: Int) -> String = {
-  let size = string.len(string.replace(w, CUT_MARK, ""))
-  if size <= n then w else string.take(w, n - n / 2) + CUT_MARK + string.take_end(w, n / 2)
+fn cut_with(w: String, n: Int, mark: String) -> String = {
+  let size = string.len(string.replace(w, mark, ""))
+  if size <= n then w else string.take(w, n - n / 2) + mark + string.take_end(w, n / 2)
 }
+
+fn cut_to(w: String, n: Int) -> String = cut_with(w, n, CUT_MARK)
 
 // The newest of the words that fit `room`, oldest first, and how many were left out. The
 // first that does not fit is cut to what is left, so something of the last one always stays.
@@ -246,6 +266,114 @@ fn newest(words: List[String], room: Int) -> (List[String], Int) = {
 
 fn left_out(n: Int) -> String =
   if n == 0 then "" else "\n\n[" + int.to_string(n) + (if n == 1 then " earlier message" else " earlier messages") + " of the user's left out to make room.]"
+
+// ---- the latest steps, as they were -----------------------------------------------------
+
+// The end of the conversation, kept word for word after the note: whole steps, each a reply
+// of the model's and all that came before the next one, so that no result is parted from its
+// call. `cut` is whether long results of the last step had to be cut.
+type Tail = { messages: List[Value], cut: Bool }
+
+let NO_TAIL = Tail { messages: [], cut: false }
+
+let OUTPUT_MARK = "\n[… part of this output was cut to make room …]\n"
+
+fn tokens_of(messages: List[Value]) -> Int = direct.estimate_messages(exchange.unmarked(messages), [])
+
+// How many tokens of the latest steps may stay, 0 for none. `alone` is the conversation with
+// the note and nothing after it, `threshold` what sets a note off: with the tools' definitions
+// and what stays it must come to half of that at most, or the next note would soon follow.
+fn room_for(messages: List[Value], alone: List[Value], tool_defs: List[Value], threshold: Int) -> Int = {
+  let talk = list.filter(messages, (m) => role_of(m) != "system")
+  let room = int.min(int.min(KEEP_TOKENS, threshold / KEEP_SHARE),
+    int.min(tokens_of(talk) / 2, threshold / 2 - direct.estimate_messages(exchange.unmarked(alone), tool_defs)))
+  if room < KEEP_LEAST then 0 else room
+}
+
+// COMIDE_COMPACT_TOKENS may be set past what the model's window holds; what stays may not.
+fn keep_threshold(limit: Int, context_window: Int?) -> Int = int.min(limit, cap_of(context_window))
+
+fn steps_of(messages: List[Value]) -> List[List[Value]] = {
+  var out: List[List[Value]] = []
+  var step: List[Value] = []
+  for m in messages {
+    if role_of(m) == "assistant" then {
+      if not list.is_empty(step) then list.push(out, step)
+      step = [m]
+    } else if not list.is_empty(step) then list.push(step, m)
+  }
+  if list.is_empty(step) then out else out + [step]
+}
+
+// The newest steps that fit `room`. The first that does not fit ends it; when that is the
+// very last step, its long results are cut.
+fn latest(messages: List[Value], room: Int) -> Tail = {
+  let steps = steps_of(messages)
+  var kept: List[Value] = []
+  var left = room
+  var fits = true
+  for step in list.reverse(steps) {
+    let size = tokens_of(step)
+    if fits and size <= left then {
+      kept = step + kept
+      left = left - size
+    } else { fits = false }
+  }
+  if list.is_empty(kept) then cut_down(list.last(steps) ?? [], room) else Tail { messages: kept, cut: false }
+}
+
+// What a command or a tool gave, or comide wrote: the only messages that may be cut.
+fn is_result(m: Value) -> Bool = role_of(m) == "tool"
+  or role_of(m) == "user" and option.map(exchange.origin_of(m), (o) => o.by) == some(exchange.BY_COMIDE)
+
+fn with_content(m: Value, text: String) -> Value =
+  value.object(list.map(value.as_object(m) ?? [], (p) => if p.0 == "content" then ("content", value.string(text)) else p))
+
+// A result cut to `n` characters of its own, with what was said while it was made whole after
+// it. `none` when words the person said in declining a command would be lost.
+fn result_cut(m: Value, n: Int) -> Value? = {
+  let text = text_of(m)
+  let (own, inside) = apart(text, option.map(exchange.origin_of(m), (o) => o.said) ?? [])
+  let short = cut_with(own, n, OUTPUT_MARK)
+  if short == own then some(m)
+  else if list.all(inside, (w) => string.contains(short, w) and count_of(short, w) == count_of(own, w)) then
+    some(with_content(m, short + string.drop(text, string.len(own))))
+  else none
+}
+
+// What a cut result takes besides its own text: the message around it, the mark, and what
+// was said while it was made.
+fn around(m: Value) -> Int = {
+  let text = text_of(m)
+  let own = without_told(text, option.map(exchange.origin_of(m), (o) => o.said) ?? [])
+  tokens_of([with_content(m, OUTPUT_MARK + string.drop(text, string.len(own)))])
+}
+
+// One step that does not fit, with its long results cut so that it does, or nothing. The
+// room is shared out evenly; a result that needs less than its share stays whole, and the
+// others share what it leaves. A share is in tokens and is used as characters, which are
+// hardly ever more than a token each.
+fn cut_down(step: List[Value], room: Int) -> Tail = {
+  var left = room - list.fold(list.filter(step, (m) => not is_result(m)), 0, (acc, m) => acc + tokens_of([m]))
+  // Each result still to be cut: its size, and what it takes besides its own text.
+  var long = list.map(list.filter(step, is_result), (m) => (tokens_of([m]), around(m)))
+  var share = 0
+  var sharing = true
+  while sharing and not list.is_empty(long) {
+    share = (left - list.fold(long, 0, (acc, r) => acc + r.1)) / list.len(long)
+    let each = share
+    let whole = list.filter(long, (r) => r.0 <= each + r.1)
+    left = left - list.fold(whole, 0, (acc, r) => acc + r.0)
+    long = list.filter(long, (r) => r.0 > each + r.1)
+    sharing = not list.is_empty(whole)
+  }
+  if list.is_empty(long) or share < CUT_LEAST_CHARS then NO_TAIL
+  else {
+    let n = share
+    let out = list.filter_map(step, (m) => if is_result(m) and tokens_of([m]) > n + around(m) then result_cut(m, n) else some(m))
+    if list.len(out) < list.len(step) or tokens_of(out) > room then NO_TAIL else Tail { messages: out, cut: true }
+  }
+}
 
 // ---- the note in its place -------------------------------------------------------------
 
@@ -275,29 +403,70 @@ fn whereabouts(reach: Reach, path: String) -> String =
 // user message so the next call follows it. `working_on` is the request the turn is in the
 // middle of, as the model was given it ("" for none), and `goal` the session's goal; both
 // go back word for word, and so do the person's words (Words). `limit` is the threshold in
-// tokens, `where` what whereabouts says.
-fn replaced(messages: List[Value], note: String, working_on: String, goal: String, limit: Int, where: String) -> List[Value] = {
+// tokens, `where` what whereabouts says. `tail` is the end of `messages` that stays as it
+// was, after the note: what the person said in it is there, and is not said in the note.
+fn replaced(messages: List[Value], note: String, working_on: String, goal: String, limit: Int, where: String, tail: Tail = NO_TAIL) -> List[Value] = {
   let system = list.filter(list.take(messages, 1), (m) => role_of(m) == "system")
   let working = string.trim(working_on) != ""
-  let words = words_of(messages, working)
+  let stays = not list.is_empty(tail.messages)
+  let request_stays = working and list.any(tail.messages, (m) => option.map(exchange.origin_of(m), (o) => o.by) == some(exchange.BY_PERSON))
+  let words = words_of(list.take(messages, list.len(messages) - list.len(tail.messages)), working and not request_stays)
   let (kept, more_out) = newest(words.before, words_room(limit))
   let dropped = words.dropped + more_out
-  let text = "[The conversation up to here was replaced by this note to make room. Tool output from before it is gone: look again at what you need." + where + "]\n\n"
+  let text = "[The conversation up to here was replaced by this note to make room. "
+    + (if not stays then "Tool output from before it is gone"
+      else "The latest steps follow it" + (if tail.cut then ", long output cut where marked" else " as they were") + "; tool output from before them is gone")
+    + ": look again at what you need." + where + "]\n\n"
     + string.trim(note)
     + (if list.is_empty(kept) and dropped == 0 then "" else "\n\nWhat the user said " + (if working then "before the request you are in the middle of" else "up to here") + ", in their words, oldest first:"
       + left_out(dropped) + list.join(list.map(kept, (w) => "\n\nUSER: " + w), ""))
     + (if string.trim(goal) == "" then "" else "\n\nThe goal of this session, in the user's words: " + goal)
-    + (if not working then "" else "\n\nThe request you are in the middle of, as it was given to you: " + working_on
+    + (if request_stays then "\n\nThe latest steps, with the request you are in the middle of, follow."
+      else if not working then (if stays then "\n\nThe latest steps follow." else "")
+      else "\n\nThe request you are in the middle of, as it was given to you: " + working_on
       + (if list.is_empty(words.after) then "" else "\n\nWhat the user said after that request, in their words, in order. Take it into account:"
         + list.join(list.map(words.after, (w) => "\n\nUSER: " + w), ""))
-      + "\n\nGo on with it.")
+      + (if stays then "\n\nYour latest steps on it follow. Go on from them." else "\n\nGo on with it."))
   system + [exchange.noted(text, kept + option.to_list(words.asked) + words.after,
-    option.map(words.asked, (_) => list.len(kept)), dropped)]
+    option.map(words.asked, (_) => list.len(kept)), dropped)] + tail.messages
+}
+
+// The conversation with the note in its place and as many of the latest steps after it as
+// there is room for, and those steps. The words that go back depend on what stays, so the
+// whole is measured again once made, and less stays if it came to more than it may.
+fn replaced_keeping(messages: List[Value], note: String, working_on: String, goal: String, limit: Int, where: String,
+    tool_defs: List[Value], threshold: Int) -> (List[Value], Tail) = {
+  let alone = replaced(messages, note, working_on, goal, limit, where)
+  var room = room_for(messages, alone, tool_defs, threshold)
+  var out = (alone, NO_TAIL)
+  while room >= KEEP_LEAST {
+    let tail = latest(messages, room)
+    let made = replaced(messages, note, working_on, goal, limit, where, tail)
+    let over = direct.estimate_messages(exchange.unmarked(made), tool_defs) - threshold / 2
+    if list.is_empty(tail.messages) or over <= 0 then {
+      out = (made, tail)
+      room = 0
+    } else { room = int.min(room, tokens_of(tail.messages)) - over }
+  }
+  out
 }
 
 fn size_of(messages: List[Value]) -> Int = list.fold(messages, 0, (acc, m) => acc + string.len(text_of(m)))
 
-type Note = { messages: List[Value], cost_usd: Float, before: Int, after: Int, kept_at: String }
+// `kept` is how many messages at the end of `messages` are the latest steps as they were,
+// `cut` whether long output in them was cut.
+type Note = { messages: List[Value], cost_usd: Float, before: Int, after: Int, kept_at: String, kept: Int, cut: Bool }
+
+// What the person is told of the latest steps, in the line that tells of the note.
+fn kept_line(n: Note) -> String =
+  if n.kept == 0 then ""
+  else "; the last " + (if n.kept == 1 then "message " else int.to_string(n.kept) + " messages ")
+    + (if n.kept == 1 then "stays" else "stay")
+    + (if n.cut then ", long output cut" else if n.kept == 1 then " as it was" else " as they were")
+
+// Whether `text` is, whole, in what stayed after the note.
+fn still_there(n: Note, text: String) -> Bool =
+  list.any(list.drop(n.messages, list.len(n.messages) - n.kept), (m) => string.contains(text_of(m), text))
 
 // Why there is no note, and what trying cost: a call that was answered is paid for,
 // whether or not its note could be used.
@@ -325,8 +494,9 @@ effect fn note_from(read: registry.Read, writer: String, effort: String, message
   }
 
 // The conversation with a note in its place, and what writing it cost. The definition
-// read is shared with the step's threshold and send (C-5).
-effect fn written(read: registry.Read, talk_model: String, effort: String, scratch: String, messages: List[Value], working_on: String, goal: String, reach: Reach) -> Result[Note, Failed] = {
+// read is shared with the step's threshold and send (C-5). `tool_defs` is the tools' own
+// definitions, as the next call will send them.
+effect fn written(read: registry.Read, talk_model: String, effort: String, scratch: String, messages: List[Value], tool_defs: List[Value], working_on: String, goal: String, reach: Reach) -> Result[Note, Failed] = {
   let named = string.trim(env.get("COMIDE_SUMMARY_MODEL") ?? "")
   let writer = if named == "" then talk_model else named
   match model.effort_from(read, writer, if writer == talk_model then effort else "") {
@@ -338,9 +508,12 @@ effect fn written(read: registry.Read, talk_model: String, effort: String, scrat
         let base = scratch + "/before-note-" + int.to_string(datetime.now_ms())
         let _ = fs.write_text(base + ".json", json.stringify(value.array(messages)))
         let readable = match fs.write_text(base + ".txt", transcript(messages, true) + "\n") { ok(_) => base + ".txt", err(_) => "" }
-        let limit = limit_for(registry.find(read.definitions, talk_model)) ?? ABOVE_TOKENS
-        let out = replaced(messages, note, working_on, goal, limit, whereabouts(reach, readable))
-        ok(Note { messages: out, cost_usd: cost, before: size_of(messages), after: size_of(out), kept_at: base + ".json" })
+        let defined = registry.find(read.definitions, talk_model)
+        let limit = limit_for(defined) ?? ABOVE_TOKENS
+        let (out, tail) = replaced_keeping(messages, note, working_on, goal, limit, whereabouts(reach, readable), tool_defs,
+          keep_threshold(limit, option.map(defined, (d) => d.context_window) ?? none))
+        ok(Note { messages: out, cost_usd: cost, before: size_of(messages), after: size_of(out), kept_at: base + ".json",
+          kept: list.len(tail.messages), cut: tail.cut })
       },
     },
   }
@@ -356,8 +529,6 @@ effect fn limit(model: String) -> Int = limit_for(registry.find(registry.definit
 fn msg(role: String, content: String) -> Value = exchange.message(role, content)
 
 fn note_of(out: List[Value]) -> String = text_of(list.last(out) ?? value.null())
-
-fn count_of(s: String, part: String) -> Int = list.len(string.split(s, part)) - 1
 
 fn place_of(s: String, part: String) -> Int = string.index_of(s, part) ?? -1
 
@@ -559,4 +730,177 @@ test "the size that sets it off follows contextWindow, unless told otherwise" {
   assert_eq(limit_from("50000", none), 50000)
   assert_eq(limit_from("-3", some(32768)), 24576)
   assert_eq(limit_from("-3", none), ABOVE_TOKENS)
+}
+
+// ---- tests of what stays after the note ------------------------------------------------
+
+fn replied(text: String) -> Value = msg("assistant", text)
+
+fn calling(ids: List[String]) -> Value = value.object([("role", value.string("assistant")), ("content", value.string("")),
+  ("tool_calls", value.array(list.map(ids, (id) => value.object([("id", value.string(id)), ("type", value.string("function")),
+    ("function", value.object([("name", value.string("shell")), ("arguments", value.string("{}"))]))]))))])
+
+// A conversation of `n` steps, each a reply and a result of `chars` characters.
+fn steps_long(n: Int, chars: Int) -> List[Value] = list.flat_map(list.range(0, n), (i) =>
+  [replied("step " + int.to_string(i)), exchange.shown("$ " + int.to_string(i) + "\n" + string.repeat("x", chars), [])])
+
+test "how much of the latest steps may stay" {
+  let talk = [msg("system", "S"), exchange.asked("fix it", "fix it")] + steps_long(100, 3000)
+  let alone = replaced(talk, "N", "fix it", "", ABOVE_TOKENS, "")
+  assert_eq(room_for(talk, alone, [], ABOVE_TOKENS), 20000)
+  // A larger threshold keeps no more, and a small window less.
+  assert_eq(room_for(talk, alone, [], 600000), 20000)
+  assert_eq(room_for(talk, alone, [], cap_of(some(32768))), 4096)
+  // COMIDE_COMPACT_TOKENS=100000 on that model: the window still says.
+  assert_eq(room_for(talk, alone, [], keep_threshold(limit_from("100000", some(32768)), some(32768))), 4096)
+  assert_eq(keep_threshold(limit_from("30000", none), none), 30000)
+  // A short conversation: half of it would be less than is worth keeping.
+  assert_eq(room_for([msg("system", string.repeat("s", 90000)), exchange.asked("hi", "hi")] + steps_long(1, 5000), alone, [], ABOVE_TOKENS), 0)
+  // The note and the tools' definitions take from it, and may leave nothing.
+  let big_note = replaced(talk, string.repeat("n", 30000), "fix it", "", 24576, "")
+  let less = room_for(talk, big_note, [], 24576)
+  assert(less > 1000 and less < 4096)
+  assert_eq(room_for(talk, big_note, [value.string(string.repeat("t", 6000))], 24576), 0)
+  // Counted in bytes: the same number of characters of Japanese is three times the tokens.
+  let of = (c: String) => room_for([replied(string.repeat(c, 6000))], alone, [], ABOVE_TOKENS)
+  assert(of("あ") > 2900 and of("あ") < 3100)
+  assert_eq(of("x"), 1000 + (tokens_of([replied("")]) / 2))
+}
+
+test "whole steps stay, the newest first, up to the first that does not fit" {
+  let talk = [msg("system", "S"), exchange.asked("fix it", "fix it")] + steps_long(10, 3000)
+  let tail = latest(talk, 4096)
+  assert_eq(tail, Tail { messages: list.drop(talk, list.len(talk) - 6), cut: false })
+  assert_eq(role_of(list.first(tail.messages) ?? value.null()), "assistant")
+  assert(tokens_of(tail.messages) <= 4096)
+  // An older step that would fit is not taken past one that does not.
+  let gap = [replied("small"), exchange.shown("ok", [])] + steps_long(1, 30000) + [replied("last"), exchange.shown("ok", [])]
+  assert_eq(latest(gap, 4096).messages, list.drop(gap, 4))
+  // One reply with several calls keeps all their results.
+  let calls = [msg("system", "S"), exchange.asked("go", "go"), calling(["a", "b"]), exchange.tool_message("a", "1"), exchange.tool_message("b", "2"), calling(["c"]), exchange.tool_message("c", "3")]
+  assert_eq(latest(calls, 4096).messages, list.drop(calls, 2))
+  assert_eq(latest(calls, tokens_of(list.drop(calls, 5))).messages, list.drop(calls, 5))
+  // An earlier note is not a step; and with no reply there is none.
+  let noted_ = [msg("system", "S"), exchange.noted("N", ["go"], some(0), 0)]
+  assert_eq(latest(noted_ + [replied("a")], 4096).messages, [replied("a")])
+  assert_eq(latest(noted_, 4096), NO_TAIL)
+  assert_eq(latest([msg("system", "S"), exchange.asked("go", "go")], 4096), NO_TAIL)
+}
+
+test "of a last step too long, the long results are cut and nothing else" {
+  let output = "first line\n" + string.repeat("x", 80000) + "\n[exit code 1]"
+  let told = exchange.with_told(exchange.shown(output, []), ["leave the tests alone"])
+  let tail = latest([msg("system", "S"), replied("run it"), told], 20000)
+  assert(tail.cut and list.len(tail.messages) == 2 and tokens_of(tail.messages) <= 20000)
+  assert_eq(list.first(tail.messages), some(replied("run it")))
+  let cut = list.last(tail.messages) ?? value.null()
+  assert(string.starts_with(text_of(cut), "first line\nxxx"))
+  assert(string.ends_with(text_of(cut), "xxx\n[exit code 1]\n\n" + exchange.told_text(["leave the tests alone"])))
+  assert_eq(count_of(text_of(cut), OUTPUT_MARK), 1)
+  assert_eq(exchange.origin_of(cut), exchange.origin_of(told))
+  // The small results stay whole, and every one answers to its call.
+  let three = [calling(["a", "b", "c"]), exchange.tool_message("a", string.repeat("x", 16000)), exchange.tool_message("b", "0123456789"), exchange.tool_message("c", "9876543210")]
+  let few = latest(three, 4096)
+  assert(few.cut and tokens_of(few.messages) <= 4096)
+  assert_eq(list.drop(few.messages, 2), list.drop(three, 2))
+  assert_eq(list.filter_map(few.messages, (m) => value.get_string(m, "tool_call_id")), ["a", "b", "c"])
+  assert(string.contains(text_of(list.get(few.messages, 1) ?? value.null()), OUTPUT_MARK))
+  // Japanese alone: cut, kept, and within the room by its bytes.
+  let ja = latest([replied("a"), exchange.shown(string.repeat("あ", 40000), [])], 20000)
+  assert(ja.cut and tokens_of(ja.messages) <= 20000 and tokens_of(ja.messages) > 19000)
+  // Cut again for less room, it has one mark still.
+  assert_eq(count_of(text_of(list.last(latest(tail.messages, 5000).messages) ?? value.null()), OUTPUT_MARK), 1)
+}
+
+test "nothing stays where a reply, a request or the person's words would be cut" {
+  let long = string.repeat("x", 30000)
+  assert_eq(latest([replied(long), exchange.shown("ok", [])], 4096), NO_TAIL)
+  assert_eq(latest([replied("done"), exchange.asked(long, long)], 4096), NO_TAIL)
+  // Whose it is, is not known.
+  assert_eq(latest([replied("a"), msg("user", long)], 4096), NO_TAIL)
+  // Less than 1,500 characters for each long result.
+  let many = (n: Int) => [replied("a")] + list.map(list.range(0, n), (i) => exchange.tool_message("c" + int.to_string(i), string.repeat("x", 16000)))
+  assert(latest(many(2), 4096).cut)
+  assert_eq(latest(many(3), 4096), NO_TAIL)
+  // Words said in declining, within the part that goes and outside it.
+  let no = "[not run: the user declined this command and said: use git clean]"
+  let step = (text: String) => [replied("a"), exchange.shown(text, ["use git clean"])]
+  assert_eq(latest(step(long + no + long), 4096), NO_TAIL)
+  let kept = latest(step(long + long + no), 4096)
+  assert(kept.cut and string.ends_with(note_of(kept.messages), no))
+  // Something like them elsewhere in the output does not stand for them.
+  assert_eq(latest(step("use git clean" + long + no + long), 4096), NO_TAIL)
+  assert_eq(CUT_MARK, "\n[… part of this message was cut to make room …]\n")
+}
+
+fn origin_at(out: List[Value]) -> Int? = option.flat_map(exchange.origin_of(list.get(out, 1) ?? value.null()), (o) => o.at)
+fn note_in(out: List[Value]) -> String = text_of(list.get(out, 1) ?? value.null())
+
+test "the note says where the latest steps are, and where the request is" {
+  let head = [msg("system", "S"), exchange.asked("first", "first"), replied("a"), exchange.shown("out", ["wait"])]
+  let step = [replied("b"), exchange.shown("ok", ["and the docs"])]
+  let as_were = "make room. The latest steps follow it as they were; tool output from before them is gone: look again at what you need.]"
+  // The request before what stays.
+  let before = replaced(head + step, "N", "first", "", ABOVE_TOKENS, "", Tail { messages: step, cut: false })
+  assert_eq(list.drop(before, 2), step)
+  assert(string.contains(note_in(before), as_were))
+  assert(string.ends_with(note_in(before), "as it was given to you: first\n\nWhat the user said after that request, in their words, in order. Take it into account:\n\nUSER: wait\n\nYour latest steps on it follow. Go on from them."))
+  assert_eq(origin_at(before), some(0))
+  assert(not string.contains(note_in(before), "and the docs"))
+  // The request in what stays.
+  let with_request = [replied("b"), exchange.asked("second", "second"), replied("c"), exchange.shown("ok", ["and the docs"])]
+  let within = replaced(head + with_request, "N", "second", "", ABOVE_TOKENS, "", Tail { messages: with_request, cut: false })
+  assert(string.ends_with(note_in(within), "oldest first:\n\nUSER: first\n\nUSER: wait\n\nThe latest steps, with the request you are in the middle of, follow."))
+  assert(not string.contains(note_in(within), "second") and not string.contains(note_in(within), "and the docs"))
+  assert_eq(origin_at(within), none)
+  // /compact, and output that was cut.
+  let compacted = replaced(head + step, "N", "", "", ABOVE_TOKENS, "", Tail { messages: step, cut: true })
+  assert(string.ends_with(note_in(compacted), "USER: first\n\nUSER: wait\n\nThe latest steps follow."))
+  assert(string.contains(note_in(compacted), "make room. The latest steps follow it, long output cut where marked; tool output from before them is gone: look again"))
+  assert_eq(origin_at(compacted), none)
+}
+
+test "what the person said is there once, in order, however often the conversation is replaced" {
+  let keeping = (ms: List[Value], on: String) => replaced_keeping(ms, "N", on, "", 24576, "", [], 24576)
+  let texts = (ms: List[Value]) => list.join(list.map(ms, text_of), "\n")
+  let start = [msg("system", "S"), exchange.asked("SAID-0", "SAID-0")] + steps_long(6, 3000) + [replied("a"), exchange.shown("[not run: SAID-1]", ["SAID-1"]), replied("b"), exchange.asked("SAID-2", "SAID-2")]
+    + steps_long(1, 3000) + [replied("c"), exchange.with_told(exchange.shown("out", []), ["SAID-3"])]
+  let (once, first_tail) = keeping(start, "SAID-2")
+  assert(list.len(first_tail.messages) > 0 and not first_tail.cut)
+  let (twice, second_tail) = keeping(once + steps_long(7, 3000) + [replied("d"), exchange.with_told(exchange.shown("out", []), ["SAID-4"])], "SAID-2")
+  assert(list.len(second_tail.messages) > 0)
+  for (out, n) in [(once, 4), (twice, 5)] {
+    let all = texts(out)
+    for i in list.range(0, n) { assert_eq(count_of(all, "SAID-" + int.to_string(i)), 1) }
+    let places = list.map(list.range(0, n), (i) => place_of(all, "SAID-" + int.to_string(i)))
+    assert_eq(places, list.sort(places))
+    let w = words_of(out, true)
+    assert_eq(w.before + option.to_list(w.asked) + w.after, list.map(list.range(0, n), (i) => "SAID-" + int.to_string(i)))
+    assert_eq(w.asked, some("SAID-2"))
+  }
+}
+
+test "with what stays the conversation is at most half the threshold, whatever words come back" {
+  // Without a tail the newest words, in ASCII, fill the room for words; with one, older
+  // Japanese ones take their place, at three times the tokens.
+  let ja = list.map(list.range(0, 4), (_) => exchange.asked(string.repeat("あ", 1000), string.repeat("あ", 1000)))
+  let en = [replied("a"), exchange.asked(string.repeat("x", 3000), string.repeat("x", 3000)), replied("b")]
+  let talk = [msg("system", "S"), exchange.asked("go", "go")] + steps_long(10, 3000) + ja + en
+  for size in [15000, 18000, 21000, 24000, 27000] {
+    let (out, tail) = replaced_keeping(talk, string.repeat("n", size), "", "", 24576, "", [], 24576)
+    assert(list.is_empty(tail.messages) or tokens_of(out) <= 12288)
+  }
+  // Where there is no room, it is what it was without any of this.
+  let short = [msg("system", "S"), exchange.asked("go", "go"), replied("a"), exchange.shown("ok", [])]
+  assert_eq(replaced_keeping(short, "N", "go", "", ABOVE_TOKENS, "", [], ABOVE_TOKENS), (replaced(short, "N", "go", "", ABOVE_TOKENS, ""), NO_TAIL))
+}
+
+test "the person is told how many messages stay" {
+  let n = Note { messages: [msg("system", "S"), msg("user", "N"), replied("is it met?")], cost_usd: 0.0, before: 0, after: 0, kept_at: "", kept: 0, cut: false }
+  assert_eq(kept_line(n), "")
+  assert_eq(kept_line({ ...n, kept: 4 }), "; the last 4 messages stay as they were")
+  assert_eq(kept_line({ ...n, kept: 4, cut: true }), "; the last 4 messages stay, long output cut")
+  assert_eq(kept_line({ ...n, kept: 1 }), "; the last message stays as it was")
+  assert(still_there({ ...n, kept: 1 }, "is it met?"))
+  assert(not still_there(n, "is it met?"))
 }

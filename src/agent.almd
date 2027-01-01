@@ -48,6 +48,7 @@ import self.rules
 import self.checkpoints
 import self.waiting
 import self.pictures
+import self.exchange
 import self.exported
 import self.openspec
 
@@ -367,7 +368,9 @@ effect fn chat(opts0: options.Options) -> Result[Int, String] = {
     system_with: system, system_without: system_plain }
   let judged = options.with_solve_ok(opts0, setup.solve_ok)
   if not opts0.live then {
-    let talk0 = Talk { opts: judged, s: start, open: false }
+    // Its marks come along: a note may take the conversation's place in this run too.
+    let talk0 = Talk { opts: judged, s: start, open: false, id: place.session_id,
+      marks: if opts0.take_up then marks_of(home, opts0.root, place.session_id)! else [] }
     let after = one_turn(talk0, setup_now(talk0, place)!,
       context_for(opts0.root, "", opts0.prompt, list.contains(setup.offered, "look"))!, opts0.prompt, place)!
     penned.close(setup)!
@@ -459,7 +462,7 @@ effect fn next_line(opts: options.Options, place: Place, s: options.Session, his
 type Talk = { opts: options.Options, s: options.Session, open: Bool, marks: List[Mark] = [], id: String = "", keep: String = "", made: Int = 0, draft: String = "", ran: String = "" }
 
 // `at` is how many messages there were before the request, -1 when the conversation has
-// since been replaced (/clear, /compact) and only the files can go back. `dir` is where
+// since been replaced (/clear, /compact, a note) and only the files can go back. `dir` is where
 // the request's copies are, "" when nothing is kept. `said` is the request's first line,
 // `text` all of it.
 type Mark = { at: Int, dir: String, said: String, text: String = "" }
@@ -528,8 +531,33 @@ effect fn marked(t: Talk, place: Place, text: String) -> Talk = {
   next
 }
 
-// The conversation was replaced: the marks can still put files back, nothing else.
+// The conversation was cleared: the marks can still put files back, nothing else.
 fn files_only(marks: List[Mark]) -> List[Mark] = list.map(marks, (m) => Mark { at: -1, dir: m.dir, said: m.said, text: m.text })
+
+// A note took the conversation's place: where it stood before a request is no longer
+// there, but for the first, which nothing but the system prompt came before.
+fn past_note(marks: List[Mark]) -> List[Mark] = list.map(marks, (m) => if m.at > 1 then { ...m, at: -1 } else m)
+
+// Whether a note (handover.almd), always the message after the system prompt, took the
+// place of `before` while it became `after`.
+fn note_came(before: List[Value], after: List[Value]) -> Bool = match list.get(after, 1) {
+  some(m) => option.map(exchange.origin_of(m), (o) => o.by) == some(exchange.BY_NOTE) and list.get(before, 1) != some(m),
+  none => false,
+}
+
+test "after a note only the first request's place in the conversation is still good" {
+  let marks = list.map([1, 5, 9, -1], (at) => Mark { at: at, dir: "d", said: "s", text: "t" })
+  assert_eq(list.map(past_note(marks), (m) => m.at), [1, -1, -1, -1])
+  assert(list.all(past_note(marks), (m) => m.dir == "d" and m.said == "s" and m.text == "t"))
+  let system = convo.message("system", "S")
+  let note = exchange.noted("N", ["a"], none, 0)
+  assert(note_came([system], [system, note]))
+  assert(note_came([system, exchange.asked("a", "a")], [system, note]))
+  assert(note_came([system, note], [system, exchange.noted("N2", ["a"], none, 0)]))
+  assert(not note_came([system, note], [system, note, exchange.asked("b", "b")]))
+  assert(not note_came([system], [system, exchange.asked("a", "a")]))
+  assert(not note_came([system], [system]))
+}
 
 effect fn talk(opts0: options.Options, place: Place) -> Result[Int, String] = {
   let u = opts0.ui
@@ -671,7 +699,12 @@ effect fn one_turn(t: Talk, setup: toolkit.Setup, text: String, typed: String, p
   let head = if changed then { ...t.s, messages: [convo.message("system", system_for(place, ok_solve))] + list.drop(t.s.messages, 1) } else t.s
   // A level recorded for another model is not this model's effective level (C-13).
   let worked = if opts1.written then penned.turn(opts1, setup, head, text, typed)! else turn.turn(opts1, setup, head, text, typed)!
-  { ...t, opts: opts1, s: worked }
+  let next = { ...t, opts: opts1, s: worked }
+  if note_came(head.messages, worked.messages) then {
+    let noted = { ...next, marks: past_note(t.marks) }
+    marks_saved(place, noted)!
+    noted
+  } else next
 }
 
 // A slash command, done.
@@ -925,7 +958,7 @@ effect fn rewind(t: Talk, place: Place, arg: String) -> Talk = {
               if list.len(loose) > 8 then println(ui.note_line(u, "  … and " + int.to_string(list.len(loose) - 8) + " more"))
             }
             if do_talk then println(ui.note_line(u, "the conversation is back to before: " + mark.said))
-            else if what != "files" then println(ui.note_line(u, "the conversation has been replaced since (/clear or /compact) and cannot go back; it stays as it is"))
+            else if what != "files" then println(ui.note_line(u, "the conversation has been replaced since (/clear, /compact, or a note that took its place) and cannot go back; it stays as it is"))
             if do_talk then {
               let back = list.take(t.s.messages, mark.at)
               // Back before the first request there is nothing to keep, and a conversation
@@ -1009,7 +1042,8 @@ effect fn aim(t: Talk, place: Place, arg: String, typed: String) -> Talk = {
 effect fn compact(t: Talk, place: Place) -> Talk = {
   let u = t.opts.ui
   if list.len(t.s.messages) < 3 then { println(ui.note_line(u, "there is nothing to make shorter yet")); t }
-  else match handover.written(registry.read()!, t.opts.model, t.opts.effort, place.setup.scratch, t.s.messages, "", t.s.goal,
+  else match handover.written(registry.read()!, t.opts.model, t.opts.effort, place.setup.scratch, t.s.messages,
+    if t.opts.written then [] else tools.definitions_for(tools.shown(setup_now(t, place)!)), "", t.s.goal,
     handover.reach_of(place.setup.door_url, place.setup.runner, t.opts.read_only, t.s.plan)) {
     err(e) => {
       println(ui.note_line(u, "a note could not be written: " + string.take(e.why, 200)))
@@ -1017,8 +1051,8 @@ effect fn compact(t: Talk, place: Place) -> Talk = {
     }
     ok(n) => {
       println(ui.note_line(u, "a note now stands in place of the conversation (" + int.to_string(n.before / 1000) + "k → "
-        + int.to_string(n.after / 1000) + "k characters, " + convo.usd(n.cost_usd) + "); what it replaced is in " + n.kept_at))
-      let noted = { ...t, s: { ...t.s, messages: n.messages, cost: t.s.cost + n.cost_usd, last_in: 0 }, marks: files_only(t.marks) }
+        + int.to_string(n.after / 1000) + "k characters, " + convo.usd(n.cost_usd) + ")" + handover.kept_line(n) + "; what it replaced is in " + n.kept_at))
+      let noted = { ...t, s: { ...t.s, messages: n.messages, cost: t.s.cost + n.cost_usd, last_in: 0 }, marks: past_note(t.marks) }
       marks_saved(place, noted)!
       noted
     }
