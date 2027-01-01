@@ -10,6 +10,8 @@ trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/fake" "$tmp/p" "$tmp/home"
 # A project whose own source does not compile: a cell is not a part of it.
 printf '[package]\nname = "p"\nversion = "0.1.0"\nedition = "2026"\n' > "$tmp/p/almide.toml"
+# The person has enabled the tool.
+printf '{ "tools": ["cell"] }' > "$tmp/settings.json"
 mkdir "$tmp/p/src"; echo 'fn broken( = ' > "$tmp/p/src/main.almd"
 python3 - "$here" "$tmp" <<'EOF'
 import json, os, subprocess, sys
@@ -38,7 +40,7 @@ replies += [say([{"tool": "cell", "args": {"code": "r", "reset": True}}]), say([
 for i, r in enumerate(replies, 1):
     json.dump(r, open(f"{tmp}/fake/reply-{i}.json", "w"))
 def run(*more, fake=f"{tmp}/fake"):
-    env = dict(os.environ, HOME=f"{tmp}/home", XDG_CONFIG_HOME=f"{tmp}/config", COMIDE_FAKE=fake, LOCAL_BASE_URL="http://127.0.0.1:9/v1", LOCAL_API_KEY="none", COMIDE_SEARXNG_URL="http://127.0.0.1:9")
+    env = dict(os.environ, HOME=f"{tmp}/home", XDG_CONFIG_HOME=f"{tmp}/config", COMIDE_FAKE=fake, COMIDE_SETTINGS=f"{tmp}/settings.json", LOCAL_BASE_URL="http://127.0.0.1:9/v1", LOCAL_API_KEY="none", COMIDE_SEARXNG_URL="http://127.0.0.1:9")
     return subprocess.run([f"{here}/comide", "-p", "go", "--root", f"{tmp}/p", "--model", "local:stand-in", *more], env=env, capture_output=True, text=True)
 def answer(n, fake=f"{tmp}/fake"):
     return json.load(open(f"{fake}/request-{n + 1}.json"))["messages"][-1]["content"].split("\n", 1)[-1]

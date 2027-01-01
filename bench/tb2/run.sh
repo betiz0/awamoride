@@ -14,7 +14,9 @@
 #             claudecli/sonnet uses this machine's claude login, via claude_bridge.py)
 #   COMIDE_SOLVE_MODEL, COMIDE_SOLVE_STRONG_MODEL
 #             golemide's models for solve, as comide's own PROVIDER:MODEL; passed into
-#             the task when set                           (default: golemide's own)
+#             the task when set (default: MODEL). solve is offered because
+#             bench/tb2/settings.json enables it; the other tools that comide leaves
+#             out by default are not
 #   INSTRUCTIONS  files the model that talks is told beside the task, colon separated;
 #             copied into the task and named in COMIDE_INSTRUCTIONS (default: none)
 #   CONFINE   app (all of comide in porta), aitrium (each tool call in porta) or none
@@ -63,7 +65,7 @@ export COMIDE_TB2_INSTRUCTIONS="${INSTRUCTIONS:-}"
 export COMIDE_TB2_MAX_STEPS="${MAX_STEPS:-200}"
 export PYTHONPATH="$HERE${PYTHONPATH:+:$PYTHONPATH}"
 
-echo "== comide $(awk '$1=="comide"{print $2}' "$BUNDLE/SOURCES") · $MODEL · solve=${COMIDE_SOLVE_MODEL:-golemide's}/${COMIDE_SOLVE_STRONG_MODEL:-golemide's} · confine=$CONFINE · max-steps=$COMIDE_TB2_MAX_STEPS · ${TASKS:-all tasks} · n=$N"
+echo "== comide $(awk '$1=="comide"{print $2}' "$BUNDLE/SOURCES") · $MODEL · tools=+solve · solve=${COMIDE_SOLVE_MODEL:-$MODEL}/${COMIDE_SOLVE_STRONG_MODEL:-same} · confine=$CONFINE · max-steps=$COMIDE_TB2_MAX_STEPS · ${TASKS:-all tasks} · n=$N"
 exec "$HARBOR" run -p "$TB2" "${include[@]}" \
   --agent-import-path comide_agent:Comide -m "$MODEL" \
   --force-build -n "$N" -o "$JOBS_DIR" \

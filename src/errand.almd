@@ -308,7 +308,8 @@ effect fn cli(args: List[String]) -> Int = {
   } else {
     let root = charge.opt(rest, "--root") ?? (env.cwd() ?? ".")
     // The keys, where the conversation finds them (envfile.almd), and the settings.
-    let _ = envfile.load(envfile.dirs_for(root)!)
+    let env_note = envfile.refused_note(envfile.load(envfile.dirs_for(root)!)!)
+    if env_note != "" then eprintln("  " + env_note)
     match open(root) {
       err(e) => {
         eprintln("the errand could not start: " + e)

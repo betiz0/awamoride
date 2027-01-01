@@ -39,15 +39,20 @@ import self.term
 // `solve_timeout_s` is how long one solve may hold the conversation (COMIDE_SOLVE_TIMEOUT_S).
 // It was 1800: a solve slowed by a rate limit then outlasted a 600 s task budget with the
 // model never getting a turn to try another way.
+// `offered` is the tools this conversation has, by name, and `unusable` the ones the person
+// enabled that cannot work here, each with why (tools.offer). Both are settled once, when
+// the conversation starts; whether `solve` can be called changes with the model, and is
+// `solve_reason`, laid over them by tools.shown.
 type Setup = { root: String, golemide: String, scratch: String, ctxgate: Bool, searx: String, solve_model: String, solve_strong: String, runner: String,
   solve_timeout_s: Int = 300, solve_notes: String = "", skills: List[(String, String)] = [],
   memory_file: String = "", allow_rules: List[String] = [], ask_rules: List[String] = [], deny_rules: List[String] = [],
   hooks_json: String = "", frozen: String = "", depth: Int = 0, self_bin: String = "comide", explore_model: String = "",
   mcp_json: String = "", door_url: String = "", door_token: String = "", keep_dir: String = "", aside: String = "",
-  // Whether golemide can be called now, why not ("" when it can), and which definitions
+  // Whether solve is enabled and golemide can be called now, why not ("" when it can), and which definitions
   // supply AWAMORIDE_* for solve; all from the same read (Decision 9, 10, C-11).
   solve_ok: Bool = false, solve_reason: String = "", solve_defined: String = "", solve_strong_defined: String = "",
-  solve_defs: List[registry.Definition] = [], effort_model: String = "" }
+  solve_defs: List[registry.Definition] = [], effort_model: String = "",
+  offered: List[String] = [], unusable: List[(String, String)] = [] }
 
 // What goes back to the model; the one line the person watching sees under the call;
 // whether that line is bad news; and what the tool spent on a model of its own (solve

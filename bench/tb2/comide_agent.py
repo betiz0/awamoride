@@ -49,8 +49,12 @@ CREDENTIALS = (
 )
 
 # Which models golemide's solve runs on, when the caller chose them (comide --help). Not
-# set, solve runs on golemide's own; Harbor's -m only names the model comide thinks with.
+# set, solve runs on the model comide thinks with (Harbor's -m).
 SOLVE_MODELS = ("COMIDE_SOLVE_MODEL", "COMIDE_SOLVE_STRONG_MODEL")
+
+# comide offers solve only where the person's settings enable it, and these runs measure
+# comide with it: this file is copied in and named in COMIDE_SETTINGS.
+SETTINGS = Path(__file__).resolve().parent / "settings.json"
 
 
 class Comide(BaseInstalledAgent):
@@ -72,6 +76,7 @@ class Comide(BaseInstalledAgent):
         if not (bundle / "bin" / "comide").is_file():
             raise RuntimeError(f"COMIDE_TB2_BUNDLE has no bin/comide: {bundle}")
         await environment.upload_dir(bundle, INSTALL_DIR)
+        await environment.upload_file(SETTINGS, f"{INSTALL_DIR}/settings.json")
         # What the model that talks is told beside the task (comide's COMIDE_INSTRUCTIONS),
         # when the caller names files for it: copied in next to the bundle.
         for i, path in enumerate(self.instruction_files()):
@@ -110,7 +115,7 @@ class Comide(BaseInstalledAgent):
             # $HOME is not granted: it is /root here, and where a task image has a
             # /root/.ssh, Landlock cannot keep it closed inside a grant of /root, so porta
             # refuses the run (break-filter-js-from-html).
-            passed = ",".join(CREDENTIALS + SOLVE_MODELS + ("COMIDE_COST_FILE", "COMIDE_INSTRUCTIONS", "TERM", "LANG"))
+            passed = ",".join(CREDENTIALS + SOLVE_MODELS + ("COMIDE_COST_FILE", "COMIDE_SETTINGS", "COMIDE_INSTRUCTIONS", "TERM", "LANG"))
             run = (
                 f"{INSTALL_DIR}/bin/porta run {INSTALL_DIR}/bin/comide --allow-root"
                 ' -v "$PWD" -v /tmp'
@@ -125,7 +130,7 @@ class Comide(BaseInstalledAgent):
         # (almide/porta#36). It is also copied every 20 s while comide runs, because a run
         # that reaches the task's timeout is killed before the copy after it.
         return (
-            f'export PATH="{INSTALL_DIR}/bin:$PATH" COMIDE_COST_FILE=/tmp/comide-cost.txt{told}; '
+            f'export PATH="{INSTALL_DIR}/bin:$PATH" COMIDE_COST_FILE=/tmp/comide-cost.txt COMIDE_SETTINGS={INSTALL_DIR}/settings.json{told}; '
             "( while sleep 20; do cp /tmp/comide-cost.txt /logs/agent/cost.txt 2>/dev/null; done ) & "
             f"{run} > /logs/agent/comide.txt 2> /logs/agent/comide.stderr.txt; "
             # comide's own exit is recorded, not returned: the verifier decides the task,

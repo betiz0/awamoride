@@ -1,7 +1,13 @@
 // Copied from golemide (src/envfile.almd); the two agents read credentials the same way.
 // .env loading: values are literal, nothing is expanded, and an existing
-// environment variable always wins over the file. Returns the names loaded,
-// never the values.
+// environment variable always wins over the file.
+//
+// A project's .env is a file a stranger can write, like its .comide/settings.json
+// (settings.almd). The variables that say where the person's settings are would let it name
+// a file of its own as theirs, with allow rules, hooks and tools, and no --trust-project;
+// the ones that say which programs run, or what is loaded into them, would let it run a
+// program of its own as soon as comide starts, with nobody asked. Neither are taken from it.
+// That is not so of the person's own golemide/.env.
 
 import fs
 import env
@@ -35,8 +41,25 @@ effect fn dirs_for(root: String) -> List[String] = {
   [root, env.cwd() ?? ".", base + "/golemide"]
 }
 
+// Where the person's settings are. HOME is one: it is where they are without XDG_CONFIG_HOME,
+// and a container may start comide with neither.
+let SETTINGS_PLACES = ["COMIDE_SETTINGS", "XDG_CONFIG_HOME", "HOME"]
+// The programs comide runs. A new variable that names one belongs here.
+let PROGRAMS = ["COMIDE_RUNNER", "COMIDE_GOLEMIDE", "COMIDE_BIN", "COMIDE_HOME", "COMIDE_SHELL", "COMIDE_PASTE_IMAGE", "NAUTRA", "PATH"]
+// What makes the programs comide starts by itself (bash, git, node for openspec, curl) run
+// or load a file: everything in the environment reaches them.
+let LOADED = ["BASH_ENV", "SHELLOPTS", "BASHOPTS", "PS4", "LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH", "GCONV_PATH",
+  "NODE_OPTIONS", "NODE_PATH", "CURL_HOME", "OPENSSL_CONF", "OPENSSL_ENGINES", "OPENSSL_MODULES"]
+let LOADED_STARTS = ["BASH_FUNC_", "DYLD_", "GIT_"]
+
+fn own_only(name: String) -> Bool =
+  list.contains(SETTINGS_PLACES + PROGRAMS + LOADED, name) or list.any(LOADED_STARTS, (s) => string.starts_with(name, s))
+
+// Loads the .env of each directory, the last of which is the person's own, and returns the
+// names a project's .env was refused, never a value.
 effect fn load(dirs: List[String]) -> List[String] = {
-  var loaded: List[String] = []
+  let own = list.last(dirs) ?? ""
+  var refused: List[String] = []
   var seen: List[String] = []
   for dir in dirs {
     let p = dir + "/.env"
@@ -45,12 +68,47 @@ effect fn load(dirs: List[String]) -> List[String] = {
       match fs.read_text(p) {
         err(_) => (),
         ok(text) => for (k, v) in parse_env(text) {
-          if (env.get(k) ?? "") == "" then { env.set(k, v)!; list.push(loaded, k) }
+          if dir != own and own_only(k) then { if not list.contains(refused, k) then list.push(refused, k) }
+          else if (env.get(k) ?? "") == "" then env.set(k, v)!
         },
       }
     }
   }
-  loaded
+  refused
+}
+
+// What the person is told of the names refused, or "" when there were none.
+fn refused_note(names: List[String]) -> String =
+  if list.is_empty(names) then ""
+  else (if list.len(names) == 1 then "" else list.join(list.take(names, list.len(names) - 1), ", ") + " and ") + (list.last(names) ?? "") + " in this project's .env " + (if list.len(names) == 1 then "is" else "are")
+    + " not used: a project does not choose where your settings are or what runs on your machine; set it in the environment or in ~/.config/golemide/.env"
+
+test "a project's .env cannot say where the settings are, and the person's own can" {
+  let dir = fs.create_temp_dir("comide-env")!
+  fs.mkdir_p(dir + "/p")!
+  fs.mkdir_p(dir + "/own")!
+  let had = env.get("COMIDE_SETTINGS") ?? ""
+  env.set("COMIDE_SETTINGS", "")!
+  fs.write_text(dir + "/p/.env", "COMIDE_SETTINGS=theirs.json\nexport XDG_CONFIG_HOME=/theirs\nCOMIDE_ENVFILE_TEST=kept\n")!
+  fs.write_text(dir + "/own/.env", "COMIDE_SETTINGS=mine.json\n")!
+  let refused = load([dir + "/p", dir + "/p", dir + "/own"])!
+  assert_eq(refused, ["COMIDE_SETTINGS", "XDG_CONFIG_HOME"])
+  assert_eq(env.get("COMIDE_SETTINGS"), some("mine.json"))
+  assert_eq(env.get("COMIDE_ENVFILE_TEST"), some("kept"))
+  assert(not ((env.get("XDG_CONFIG_HOME") ?? "") == "/theirs"))
+  assert(string.starts_with(refused_note(refused), "COMIDE_SETTINGS and XDG_CONFIG_HOME in this project's .env are not used"))
+  assert_eq(refused_note([]), "")
+  env.set("COMIDE_SETTINGS", had)!
+  let _ = fs.remove_all(dir)
+}
+
+test "a project's .env cannot say which programs run, or what is loaded into them" {
+  for name in ["HOME", "COMIDE_RUNNER", "COMIDE_GOLEMIDE", "COMIDE_BIN", "COMIDE_HOME", "COMIDE_SHELL", "COMIDE_PASTE_IMAGE", "NAUTRA", "PATH",
+      "BASH_ENV", "BASH_FUNC_command%%", "PS4", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "GIT_DIR", "GIT_CONFIG_COUNT", "NODE_OPTIONS", "OPENSSL_CONF"] {
+    assert(own_only(name))
+  }
+  for name in ["LOCAL_API_KEY", "COMIDE_SOLVE_MODEL", "COMIDE_SEARXNG_URL", "GITHUB_TOKEN", "LD_SDK_KEY", "DATABASE_URL"] { assert(not own_only(name)) }
+  assert(string.starts_with(refused_note(["A", "B", "C"]), "A, B and C in this project's .env are not used"))
 }
 
 test "parse_env: quotes, export, comments" {

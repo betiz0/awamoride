@@ -166,7 +166,7 @@ Esc でやめます。対応しない `api` や認証情報が足りないモデ
 レベルが表示されます。`プロバイダ:モデル` では `/thinking LEVEL` は `--effort LEVEL` と同じ
 値が送られます。
 
-`solve` は、golemide が呼べるときは会話のモデルで動きます。`プロバイダ:モデル`、または
+[有効にした](#ツール) `solve` は、golemide が呼べるときは会話のモデルで動きます。`プロバイダ:モデル`、または
 `models.json` で `api` が `openai-completions` で `headers` を持たないモデルがそれにあたります。
 `openai-responses` や `headers` を持つモデルでは `solve` は示されず、会話のモデルが `edit` と `write`
 で直接編集します。`COMIDE_SOLVE_MODEL` に同じ形で別のモデルを書けば、そのモデルだけで判定して
@@ -178,11 +178,24 @@ golemide には効きません。`claude` のときは Claude Code のツール�
 
 任意：読む・地図を作る・出力を要約するために [hew](https://github.com/O6lvl4/hew)、
 [gramide](https://github.com/O6lvl4/gramide)、[ctxgate](https://github.com/O6lvl4/ctxgate) を `PATH` に。
-`web_search` には手元の [SearXNG](#web-検索) が要ります。
+[有効にした](#ツール) `web_search` には、手元の [SearXNG](#web-検索) が要ります。
 
 ## ツール
 
-モデルが使うツールは、どれも既にあるプログラムです。
+モデルが使うツールは、どれも既にあるプログラムです。どの会話にもあるのは、ターミナルと
+`read`・`search`・`tree`・`edit`・`write` です。ほかのツールは、`~/.config/comide/settings.json` の
+`tools` に名前を書いたときだけ使えます。示したツールの説明は、使わなくても呼び出しのたびに
+モデルへ送られるためです。次のように書くと、すべて有効になります。
+
+```json
+{ "tools": ["outline", "map", "look", "solve", "explore", "web_search",
+             "web_fetch", "remember", "cell", "reference"] }
+```
+
+`cell` を書くと `reference` も有効になります。`skill` は[スキル](#スキル)があるとき、`mcp_tools`・
+`mcp_describe`・`mcp_call` は [MCP サーバー](#mcp-サーバー)があるときに、書かなくても使えます。
+有効なツール、無効なツール、有効だがここでは動かせないツールとその理由（検索エンジンが
+答えないなど）は `/status` で出ます。有効にしていないツールをモデルが呼んでも、断ります。
 
 | ツール | プログラム |
 |---|---|
@@ -197,7 +210,7 @@ golemide には効きません。`claude` のときは Claude Code のツール�
 | `cell` | Almide のコンパイラ。Almide の断片を1回だけ実行し、`import`・`type`・`fn` と、型を書いた `let` / `var` を次のセルに残す（[docs/cells.md](docs/cells.md)） |
 
 会話のモデルは画像を読めないことがあります（既定の `cf:glm-5.3` は画像を断ります）。そこで
-画像は会話に入れません。`look` が画像を読めるモデルに見せ、その答えを文章で受け取ります。
+画像は会話に入れません。有効にした `look` が画像を読めるモデルに見せ、その答えを文章で受け取ります。
 `@` で名指しした画像、Ctrl+V で貼った画像、comide が自分で作った画像のどれにも使えます。
 会話のモデルは画像を見たのではなく、説明を読んだだけなので、誰も尋ねなかった細部は
 落ちることがあります。
@@ -318,7 +331,7 @@ comide が `openspec` を呼ぶのは `OPENSPEC_TELEMETRY=0` を付けてで、�
 
 プロジェクトごとに、セッションをまたいで残るメモのファイルが 1 つあります。
 `~/.comide/memory/<プロジェクトのパス>/MEMORY.md` で、メモ 1 件が日付つきの 1 行です。
-そのプロジェクトの会話の最初に毎回読み、モデルは `remember` ツールで書き足します。
+そのプロジェクトの会話の最初に毎回読み、モデルは [有効にした](#ツール) `remember` ツールで書き足します。
 書くのは、あなたが直したこと、伝えた好み、探すのに手間がかかった場所などです。
 `/memory` でファイルの場所が出ます。メモを直したり消したりするには、ファイルを編集します。
 comide が覚えていることは、このファイルがすべてです。
@@ -340,7 +353,7 @@ comide が「達成したか」を尋ねます。まだなら、モデルは作�
 ## 助手
 
 ある処理がどこにあるかを探すと、20 回読むこともあり、その 20 回分がすべて会話に
-残ります。`explore` ツールは、そういう問いを助手に渡します。助手は `--read-only` で
+残ります。[有効にした](#ツール) `explore` ツールは、そういう問いを助手に渡します。助手は `--read-only` で
 起動した別の comide で、自分の会話の中で調べます。戻ってくるのは答えだけです。
 
 助手のモデルは `$COMIDE_EXPLORE_MODEL` で、未設定なら会話のモデルです。速くて安い
@@ -483,6 +496,23 @@ nautra か端末のプログラム（`build/comide-shell`。`nautra/build.sh` �
 慎重にする方向にしか働かないからです。`allow` のルールとフックは、`--trust-project` を
 付けて一度起動した後、ファイルがそのときの内容のままである間だけ使います。
 
+`tools` には、加える[ツール](#ツール)の名前を書きます。あなたの複数のファイルに書いた名前は、
+合わせて使います。プロジェクトの `tools` は、信頼していても使わず、使わないことを表示します。
+
+あなたの設定の場所も、あなたのマシンで動かすプログラムも、プロジェクトには決めさせません。
+プロジェクトと作業ディレクトリの `.env` にある次の変数は、会話でもおつかいでも使わず、
+使わなかった変数の名前を表示します。
+
+- 設定の場所: `COMIDE_SETTINGS`、`XDG_CONFIG_HOME`、`HOME`
+- comide が動かすプログラム: `COMIDE_RUNNER`、`COMIDE_GOLEMIDE`、`COMIDE_BIN`、`COMIDE_HOME`、
+  `COMIDE_SHELL`、`COMIDE_PASTE_IMAGE`、`NAUTRA`、`PATH`
+- そのプログラムが読み込むもの: `BASH_ENV`、`LD_PRELOAD`、`NODE_OPTIONS`、`OPENSSL_CONF` や、
+  `GIT_` で始まるすべてなど（全体は `src/envfile.almd` にあります）
+
+そこに書いていた場合は、comide を起動する側の環境変数か `~/.config/golemide/.env` に移して
+ください。これは、信頼できないプロジェクトを囲い込む仕組みではありません。モデルの接続先など、
+ほかの変数は `.env` で決められます。
+
 `read` のルールは、読むツールすべて（`read`、`outline`、`search`、`tree`）に効きます。
 `edit` のルールは、ファイルを書く 2 つのツールの両方に効きます。パスは書き方ではなく
 指している場所で比べます。`a/../.env`、`././.env`、`.ENV` は、`deny` と `ask` にとっては
@@ -591,7 +621,7 @@ comide のファイルに落として、`@` つきで文に入れます。`!` �
 
 ## Web 検索
 
-`web_search` には、JSON で答える SearXNG を手元だけで動かしておきます。
+`web_search` と `web_fetch` は[有効にした](#ツール)ときに使えます。`web_search` には、JSON で答える SearXNG を手元だけで動かしておきます。
 
 ```sh
 mkdir -p ~/.config/searxng

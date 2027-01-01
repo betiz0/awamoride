@@ -6,9 +6,14 @@
 //   .comide/settings.json              the project's
 //
 //   { "permissions": { "allow": ["shell(git status*)"], "ask": [], "deny": ["read(.env*)"] },
-//     "hooks": { ... } }
+//     "hooks": { ... },
+//     "tools": ["map", "web_fetch"] }
 //
 // The lists of all the files are joined; `deny` wins wherever it was written.
+//
+// `tools` names the tools the conversation has beside the ones it always has (tools.almd).
+// It is the person's alone: a tool can reach outside (web_fetch) or spend on another model
+// (explore, solve, look), so a project's file does not choose, not even a trusted one.
 //
 // The project's file is the one a stranger can write. A repository that is cloned and
 // opened must not be able to let its own commands through, or run its own hooks, by
@@ -24,7 +29,7 @@ import env
 import self.place
 
 // `mcp` is the `mcpServers` object: the programs and addresses whose tools can be reached (mcp.almd).
-type Settings = { allow: List[String], ask: List[String], deny: List[String], hooks: Value, mcp: Value }
+type Settings = { allow: List[String], ask: List[String], deny: List[String], hooks: Value, mcp: Value, tools: List[String] = [] }
 
 fn nothing() -> Settings = Settings { allow: [], ask: [], deny: [], hooks: value.object([]), mcp: value.object([]) }
 
@@ -34,7 +39,18 @@ fn texts(v: Value, key: String) -> List[String] =
 fn of_doc(doc: Value) -> Settings = {
   let p = value.get(doc, "permissions") ?? value.object([])
   Settings { allow: texts(p, "allow"), ask: texts(p, "ask"), deny: texts(p, "deny"), hooks: value.get(doc, "hooks") ?? value.object([]),
-    mcp: value.get(doc, "mcpServers") ?? value.object([]) }
+    mcp: value.get(doc, "mcpServers") ?? value.object([]), tools: list.unique(texts(doc, "tools")) }
+}
+
+// What is wrong with the shape of a file's `tools`, for the person, or "". What can be
+// read of it is used all the same.
+fn tools_problem(path: String, doc: Value) -> String = match value.get(doc, "tools") {
+  none => "",
+  some(v) => match value.as_array(v) {
+    err(_) => "\"tools\" in " + path + " is not a list of names, and is not used",
+    ok(items) => if list.all(items, (m) => result.is_ok(value.as_string(m))) then ""
+      else "\"tools\" in " + path + " holds something that is not a name; only the names in it are used",
+  },
 }
 
 // Hooks of two files, event by event: the entries of both.
@@ -44,7 +60,8 @@ fn hooks_joined(a: Value, b: Value) -> Value = {
 }
 
 fn joined(a: Settings, b: Settings) -> Settings =
-  Settings { allow: a.allow + b.allow, ask: a.ask + b.ask, deny: a.deny + b.deny, hooks: hooks_joined(a.hooks, b.hooks), mcp: value.merge(a.mcp, b.mcp) }
+  Settings { allow: a.allow + b.allow, ask: a.ask + b.ask, deny: a.deny + b.deny, hooks: hooks_joined(a.hooks, b.hooks), mcp: value.merge(a.mcp, b.mcp),
+    tools: list.unique(a.tools + b.tools) }
 
 // The part of a project's settings that can only make comide more careful.
 fn careful_part(s: Settings) -> Settings = Settings { allow: [], ask: s.ask, deny: s.deny, hooks: value.object([]), mcp: value.object([]) }
@@ -52,18 +69,30 @@ fn careful_part(s: Settings) -> Settings = Settings { allow: [], ask: s.ask, den
 fn asks_for_trust(s: Settings) -> Bool =
   not list.is_empty(s.allow) or not list.is_empty(value.as_object(s.hooks) ?? []) or not list.is_empty(value.as_object(s.mcp) ?? [])
 
-fn parsed(path: String, text: String) -> Result[Settings, String] =
+fn document(path: String, text: String) -> Result[Value, String] =
   match json.parse(text) {
     err(e) => err(path + " is not JSON: " + e),
-    ok(doc) => ok(of_doc(doc)),
+    ok(doc) => ok(doc),
   }
 
-effect fn read_file(path: String) -> Result[Settings, String] =
-  if not fs.is_file(path) then ok(nothing())
+// One of the person's files, and what is wrong with it that does not stop comide.
+fn parsed(path: String, text: String) -> Result[Loaded, String] = match document(path, text) {
+  err(e) => err(e),
+  ok(doc) => ok(Loaded { settings: of_doc(doc), notes: list.filter([tools_problem(path, doc)], (n) => n != "") }),
+}
+
+effect fn read_file(path: String) -> Result[Loaded, String] =
+  if not fs.is_file(path) then ok(Loaded { settings: nothing(), notes: [] })
   else match fs.read_text(path) {
     err(e) => err(path + ": " + e),
     ok(text) => parsed(path, text),
   }
+
+// The project's file, without its `tools`, and what the person hears when it has any.
+fn of_project(doc: Value) -> Loaded = Loaded { settings: { ...of_doc(doc), tools: [] },
+  notes: if option.is_none(value.get(doc, "tools")) then [] else [PROJECT_TOOLS_NOTE] }
+
+let PROJECT_TOOLS_NOTE = "\"tools\" in this project's .comide/settings.json is not used: only your own settings choose the tools"
 
 fn project_file(root: String) -> String = root + "/.comide/settings.json"
 fn trust_copy(home: String, root: String) -> String = home + "/.comide/trust/" + place.key_of(root) + ".json"
@@ -76,16 +105,21 @@ effect fn load(root: String, trust_now: Bool) -> Result[Loaded, String] = {
   let home = env.get("HOME") ?? ""
   let config = env.get("XDG_CONFIG_HOME") ?? ""
   let base = if config == "" then home + "/.config" else config
-  var all = read_file(base + "/comide/settings.json")!
+  let own = read_file(base + "/comide/settings.json")!
+  var all = own.settings
+  var notes: List[String] = own.notes
   for p in list.filter(list.map(string.split(env.get("COMIDE_SETTINGS") ?? "", ":"), (x) => string.trim(x)), (x) => x != "") {
     if not fs.is_file(p) then { let _: Settings = err("no settings file at " + p + " (named in COMIDE_SETTINGS)")! }
-    all = joined(all, read_file(p)!)
+    let named = read_file(p)!
+    all = joined(all, named.settings)
+    notes = notes + named.notes
   }
-  var notes: List[String] = []
   let pf = project_file(root)
   if fs.is_file(pf) then {
     let text = fs.read_text(pf)!
-    let mine = parsed(pf, text)!
+    let found = of_project(document(pf, text)!)
+    let mine = found.settings
+    notes = notes + found.notes
     if not asks_for_trust(mine) then { all = joined(all, mine) }
     else {
       let copy = trust_copy(home, root)
@@ -126,4 +160,39 @@ test "of a project that has not been trusted, only what makes comide more carefu
 test "a project's trust is kept beside the person's files, by the project's path" {
   assert_eq(trust_copy("/h", "/w/p"), "/h/.comide/trust/%2Fw%2Fp.json")
   assert_eq(project_file("/w/p"), "/w/p/.comide/settings.json")
+}
+
+fn settings_of(text: String) -> Settings = of_doc(json.parse(text) ?? value.null())
+
+test "the tools of two of the person's files are joined, each name once" {
+  let j = joined(settings_of("{\"tools\":[\"map\",\"look\"]}"), settings_of("{\"tools\":[\"look\",\"solve\",\"solve\"]}"))
+  assert_eq(j.tools, ["map", "look", "solve"])
+}
+
+test "a tools setting of the wrong shape is said, and what can be read of it is used" {
+  let load_text = (text: String) => parsed("/s.json", text) ?? Loaded { settings: nothing(), notes: ["not read"] }
+  let word = load_text("{\"tools\":\"map\",\"permissions\":{\"deny\":[\"shell\"]}}")
+  assert_eq(word.settings.tools, [])
+  assert_eq(word.settings.deny, ["shell"])
+  assert_eq(word.notes, ["\"tools\" in /s.json is not a list of names, and is not used"])
+  let mixed = load_text("{\"tools\":[\"map\",3,null,\"look\"]}")
+  assert_eq(mixed.settings.tools, ["map", "look"])
+  assert_eq(list.len(mixed.notes), 1)
+  assert_eq(load_text("{\"tools\":[\"map\"]}").notes, [])
+  assert_eq(load_text("{}").notes, [])
+}
+
+test "a project's tools are never used, are said not to be, and need no trust" {
+  let only = of_project(json.parse("{\"tools\":[\"solve\"]}") ?? value.null())
+  assert_eq(only.settings, nothing())
+  assert_eq(only.notes, [PROJECT_TOOLS_NOTE])
+  assert(not asks_for_trust(only.settings))
+  // The same for a project that asks for trust: whole when trusted, its careful part when not.
+  let more = of_project(json.parse("{\"tools\":[\"solve\"],\"permissions\":{\"allow\":[\"shell\"],\"deny\":[\"edit\"]}}") ?? value.null())
+  assert(asks_for_trust(more.settings))
+  assert_eq(joined(nothing(), more.settings).tools, [])
+  assert_eq(joined(nothing(), more.settings).allow, ["shell"])
+  assert_eq(joined(nothing(), careful_part(more.settings)).tools, [])
+  assert_eq(more.notes, [PROJECT_TOOLS_NOTE])
+  assert_eq(of_project(value.object([])).notes, [])
 }

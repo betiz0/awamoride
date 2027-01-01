@@ -116,6 +116,7 @@ commit_of() { git -C "$1" rev-parse --short HEAD 2>/dev/null || echo unknown; }
   elif [ "$agent" = comide ]; then
     echo "bundle:"; sed 's/^/  /' "$BUNDLE/SOURCES"
     echo "max_steps: ${MAX_STEPS:-200}"
+    echo "comide_settings: $(cat "$rig/settings.json")"
   fi
   echo "harbor: $(commit_of "$GH/harbor")"
   echo "terminal-bench-2: $(commit_of "$TB2")"
