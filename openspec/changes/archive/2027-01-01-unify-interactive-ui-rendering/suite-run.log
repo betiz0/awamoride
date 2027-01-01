@@ -1,0 +1,22 @@
+9549b58a194fc621ba5c159b1f39d741dd48042c26f1989ff00e797f19c8654b
+
+Fingerprint command (run at the repository root, before and after the suites; both matched):
+change=unify-interactive-ui-rendering; { git rev-parse HEAD; git diff HEAD --binary -- ":(exclude)openspec/changes/$change/tasks.md"; git ls-files -z --others --exclude-standard | grep -zv -e 'suite-run\.log$' -e '/verify[0-9]*\.md$' -e '/d-verify[0-9]*\.md$' | grep -zvxF "openspec/changes/$change/tasks.md" | sort -z | xargs -0 -r sha256sum; } | sha256sum
+
+Command: openspec validate unify-interactive-ui-rendering --strict
+Exit code: 0
+Result: Change 'unify-interactive-ui-rendering' is valid
+
+Command: almide check
+Exit code: 0
+Result: Checked 62 files — No errors found
+
+Command: almide test
+Exit code: 0
+Result: 50 via WASM, 0 via native fallback, 0 failed (of 50 files); All 50 test file(s) passed; 241 tests in 50 files
+
+Command: sh ci/check.sh
+Exit code: 0
+Result: all checks passed (the nautra section is skipped: no nautra on PATH or in NAUTRA; the individual PTY reproductions ran in this run: "ok: input box redraw", the /model, /thinking and permission screen replays, and the resize/paste cases)
+
+Unverified: none.
