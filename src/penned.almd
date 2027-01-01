@@ -213,7 +213,7 @@ effect fn heard(opts: options.Options, scratch: String, read: registry.Read, n: 
         else match model.settle_written(c, exchange.used_ids(messages)) {
           err(e) => err(e),
           ok(r) => ok(Heard { reply: some(exchange.Reply { content: r.content, reasoning: r.reasoning, calls: [], finish: r.finish,
-            usd: r.cost_usd, input: r.input_tokens, cached: r.cached_tokens, output: r.output_tokens }),
+            usd: r.cost_usd, input: r.input_tokens, cached: r.cached_tokens, output: r.output_tokens, cache_written: r.cache_written }),
             shown: string.trim(shown), effort: r.effort, step: n, responses: responses, secrets: heard_secrets }),
         }
       },
@@ -555,7 +555,7 @@ effect fn turn(opts: options.Options, setup0: toolkit.Setup, s: options.Session,
         }
         let history = handover.has_history(messages)
         if turn.needs_note(messages, [], too_long, last_in, defined, windowed, history) then {
-          match handover.written(read, opts.model, opts.effort, setup.scratch, messages, user, aim,
+          match handover.written(read, opts.model, opts.effort, setup.scratch, messages, [], user, aim,
             handover.reach_of(setup.door_url, setup.runner, opts.read_only, s.plan)) {
             err(e) => {
               options.show(opts, "\n" + ui.note_line(u, "the conversation is long, and a note could not be written in its place: " + string.take(e.why, 200)))!
@@ -564,11 +564,12 @@ effect fn turn(opts: options.Options, setup0: toolkit.Setup, s: options.Session,
             },
             ok(n) => {
               options.show(opts, "\n" + ui.note_line(u, "the conversation was long; a note now stands in its place (" + int.to_string(n.before / 1000) + "k → "
-                + int.to_string(n.after / 1000) + "k characters, " + convo.usd(n.cost_usd) + "); what it replaced is in " + n.kept_at))!
+                + int.to_string(n.after / 1000) + "k characters, " + convo.usd(n.cost_usd) + ")" + handover.kept_line(n) + "; what it replaced is in " + n.kept_at))!
               messages = n.messages
               cost = cost + n.cost_usd
               last_in = 0
-              aim_asked = false
+              // The question about the goal may have gone with what the note replaced.
+              aim_asked = aim_asked and handover.still_there(n, goal.asked(aim))
             },
           }
         }
@@ -596,7 +597,7 @@ effect fn turn(opts: options.Options, setup0: toolkit.Setup, s: options.Session,
           let written = said.written_reply(r0.content, mask, r0.finish != "length", true)
           let r = exchange.Reply { content: written.record,
             reasoning: r0.reasoning, calls: r0.calls, finish: r0.finish,
-            usd: r0.usd, input: r0.input, cached: r0.cached, output: r0.output }
+            usd: r0.usd, input: r0.input, cached: r0.cached, output: r0.output, cache_written: r0.cache_written }
           responses = h.responses
           let sent_effort = h.effort
           steps = steps + 1
@@ -604,7 +605,7 @@ effect fn turn(opts: options.Options, setup0: toolkit.Setup, s: options.Session,
           tin = tin + r.input
           tcached = tcached + r.cached
           tout = tout + r.output
-          last_in = r.input
+          last_in = exchange.whole_input(r.input, r.cached, r.cache_written)
           list.push(messages, exchange.assistant_message(r, []))
           turn.record_cost(s.cost + cost)!
           match or_empty(written.said, asked and string.trim(first_said) != "") {

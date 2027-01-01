@@ -26,7 +26,9 @@ type ToolCall = { id: String, name: String, arguments: String }
 type Reply = { content: String, reasoning: String, calls: List[ToolCall], finish: String,
   cost_usd: Float, input_tokens: Int, cached_tokens: Int, output_tokens: Int, ms: Int,
   // The thinking level actually sent in this call, for the conversation record (C-13).
-  effort: String }
+  effort: String,
+  // Input the provider put in its cache, counted in neither of the two above (exchange.whole_input).
+  cache_written: Int = 0 }
 
 // A call is either a legacy almai.live one or one sent directly from models.json
 // (Decision 1), together with the level actually sent (C-13).
@@ -278,13 +280,13 @@ effect fn settle_with(c: Call, used: List[String], written: Bool) -> Result[Repl
   Legacy(p) => match live.finish(p) {
     err(e) => err(core.error_text(e)),
     ok(r) => ok(Reply { content: r.content, reasoning: r.reasoning, calls: list.map(r.calls, (t) => ToolCall { id: t.id, name: t.name, arguments: t.arguments }),
-      finish: core.finish_name(r.finish), cost_usd: r.cost.usd, input_tokens: core.count(r.usage.input), cached_tokens: core.count(r.usage.cache_read),
+      finish: core.finish_name(r.finish), cost_usd: r.cost.usd, input_tokens: core.count(r.usage.input), cached_tokens: core.count(r.usage.cache_read), cache_written: core.count(r.usage.cache_write),
       output_tokens: core.count(r.usage.output), ms: r.ms, effort: c.effort }),
   },
   Defined(d) => {
     let build = (r: direct.Reply) => ok(Reply { content: r.content, reasoning: r.reasoning,
       calls: list.map(r.calls, (t) => ToolCall { id: t.id, name: t.name, arguments: t.arguments }),
-      finish: r.finish, cost_usd: r.usd, input_tokens: r.input_tokens, cached_tokens: r.cached_tokens,
+      finish: r.finish, cost_usd: r.usd, input_tokens: r.input_tokens, cached_tokens: r.cached_tokens, cache_written: r.cache_written,
       output_tokens: r.output_tokens, ms: r.ms, effort: c.effort })
     if written then match direct.finish_written(d, used) { err(e) => err(e), ok(r) => build(r) }
     else match direct.finish(d, used) { err(e) => err(e), ok(r) => build(r) }

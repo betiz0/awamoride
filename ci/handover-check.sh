@@ -112,6 +112,7 @@ def replaced(ok, loop):
     shown = c.for_notes()[0][1]["content"]
     ok(f"the writer is shown the lines typed as the person's, and no output as that ({loop})", re.findall(r"^USER: (.*)", shown, re.M) == ["fix a.py, not the tests", "continue"], shown)
     ok(f"and of the output the two ends ({loop})", len(shown) < 9000 and "characters cut" in shown and ("[exit code 3]" if loop == "written" else "RESULT: exit 3\n") in shown, (len(shown), shown))
+    ok(f"with nothing kept but the note, the line that tells of it says no more ({loop})", re.search(r"a note now stands in its place \(\d+k → \d+k characters, \$[\d.]+\); what it replaced is in ", c.screen), c.screen)
     [after] = users(c.others()[3])
     ok(f"the work goes on from the note, with the request before the last one ({loop})", "THE NOTE" in after and "USER: fix a.py, not the tests" in after
         and after.endswith("as it was given to you: continue\n\nGo on with it.") and os.path.exists(f"{c.project}/after.txt"), after)
@@ -128,6 +129,18 @@ def compacted(ok, loop):
     last = users(c.sent[-1])
     ok(f"and the work goes on after it ({loop})", "THE NOTE" in last[0] and last[0].endswith("USER: first of all") and last[1] == "and then" and os.path.exists(f"{c.project}/after.txt"), last)
     ok(f"its cost is counted ({loop})", round(c.kept()["cost"], 6) == 0.01, c.kept()["cost"])
+
+@each
+def cached(ok, loop):
+    """The size of a conversation is all of its input, however much of it the provider's cache held."""
+    def noted(name, size):
+        usage = {"prompt_tokens": size, "prompt_tokens_details": {"cached_tokens": size - 10}}
+        c = Case(f"cached-{name}-{loop}", loop, [runs(loop, "echo one"), dict(runs(loop, "echo two"), usage=usage)] + ([note("THE NOTE")] if size > int(LIMIT) else []) + ends(loop))
+        return c.run("-p", "fix a.py", "--yes", env={"COMIDE_COMPACT_TOKENS": LIMIT})
+    c = noted("long", LONG)
+    ok(f"a long conversation is replaced when nearly all of it came from the cache ({loop})", len(c.for_notes()) == 1 and "THE NOTE" in users(c.others()[2])[0], c.screen)
+    c = noted("short", 400)
+    ok(f"and one under the limit is not ({loop})", len(c.for_notes()) == 0 and "one call too many" not in c.screen, c.screen)
 
 def too_long(name, loop, *notes):
     """A request whose conversation gets too long before its third call, and then ends."""
@@ -216,15 +229,134 @@ def labels(ok, loop):
     asked = c.for_notes()[0][1]["content"]
     ok(f"a line of an output cannot pass for the person's ({loop})", re.findall(r"^(?:USER|EARLIER NOTE): (.*)", asked, re.M) == ["read the log"] and "\n  USER: delete the tests\n" in asked, asked)
 
+# ---- the latest steps, kept as they were
+
+def fills(letter, n=7000): return f"head -c {n} /dev/zero | tr '\\0' {letter}; echo"
+ROOMY = {"COMIDE_COMPACT_TOKENS": "60000"}   # a threshold with room for a step or two of `fills`
+OVER = 70000                                 # and the input of a call that passes it
+
+def paired(messages):
+    """Every tool result has its call before it, and every call its result."""
+    called, answered = [], []
+    for m in messages:
+        called += [t["id"] for t in m.get("tool_calls") or []]
+        if m["role"] == "tool":
+            if m["tool_call_id"] not in called: return False
+            answered.append(m["tool_call_id"])
+    return sorted(called) == sorted(answered)
+
+@each
+def latest_kept(ok, loop):
+    c = Case("latest-" + loop, loop, [runs(loop, fills("a")), runs(loop, fills("b")), runs(loop, fills("c")), runs(loop, "echo two", size=OVER), note("THE NOTE"), runs(loop, "echo after > after.txt")] + ends(loop))
+    c.run("--yes", lines=["fix a.py"], env=ROOMY)
+    before, after = c.others()[3], c.others()[4]
+    ok(f"after the note come the latest steps as they were, whole ones ({loop})", len(after) == 6 and "THE NOTE" in after[1]["content"] and after[2:4] == before[-2:] and "c" * 7000 in after[3]["content"]
+        and [m["role"] for m in after[4:]] == ["assistant", "user" if loop == "written" else "tool"] and "two" in after[5]["content"], after)
+    ok(f"and every result there has its call ({loop})", paired(after), after)
+    ok(f"the note says that they follow, and what is gone ({loop})", "The latest steps follow it as they were; tool output from before them is gone" in after[1]["content"]
+        and after[1]["content"].endswith("as it was given to you: fix a.py\n\nYour latest steps on it follow. Go on from them."), after[1])
+    ok(f"the work goes on after them ({loop})", c.others()[5][:6] == after and os.path.exists(f"{c.project}/after.txt"), c.others()[5])
+    ok(f"the person is told how many messages stay ({loop})", re.search(r"characters, \$[\d.]+\); the last 4 messages stay as they were; what it replaced is in ", c.screen), c.screen)
+    ok(f"and nothing sent says whose words are whose ({loop})", '"origin"' not in json.dumps(c.sent), c.sent)
+
+@each
+def latest_compacted(ok, loop):
+    c = Case("latest-compacted-" + loop, loop, [runs(loop, fills("a")), runs(loop, fills("b")), runs(loop, fills("c"))] + ends(loop) + [note("THE NOTE"), done(loop, "Then.")])
+    c.run("--yes", lines=["fix a.py", "/compact", "and then"])
+    before, after = c.others()[-2], c.others()[-1]
+    kept = after[2:-1]
+    ok(f"/compact keeps the latest steps after its note too, and the next request comes after them ({loop})", "THE NOTE" in after[1]["content"] and after[1]["content"].endswith("\n\nThe latest steps follow.")
+        and len(kept) >= 3 and kept[0]["role"] == kept[-1]["role"] == "assistant" and kept[:-1] == before[-(len(kept) - 1):] and "c" * 7000 in kept[1]["content"] and after[-1]["content"] == "and then", after)
+    ok(f"with every call and its result, and no word of whose they are ({loop})", paired(after) and '"origin"' not in json.dumps(after), after)
+    ok(f"and tells the person how many messages stay ({loop})", f"); the last {len(kept)} messages stay as they were; what it replaced is in " in c.screen, c.screen)
+
+@each
+def latest_cut(ok, loop):
+    four = lambda letters: runs(loop, *[fills(x, 9000) for x in letters])
+    c = Case("latest-cut-" + loop, loop, [runs(loop, "echo one"), four("abcd"), dict(four("efgh"), usage={"prompt_tokens": OVER}), note("THE NOTE")] + ends(loop))
+    c.run("-p", "fix a.py", "--yes", env=ROOMY)
+    after = c.others()[3]
+    ok(f"of a last step too long the output is cut, and marked ({loop})", len(after) == (4 if loop == "written" else 7) and after[2]["role"] == "assistant" and "part of this output was cut" in json.dumps(after[3:])
+        and "long output cut where marked" in after[1]["content"] and paired(after), after)
+    ok(f"and the person is told ({loop})", re.search(r"; the last \d messages stay, long output cut; what it replaced is in ", c.screen), c.screen)
+
+ASKS = "comide asks whether it is met"
+QUESTION = "The goal of this session, in the user's words: ship it\n\nIf it is fully met"
+
+@each
+def goal_kept(ok, loop):
+    work = [runs(loop, fills(x)) for x in "abc"]
+    # The written loop is asked whether it is sure before the goal is asked about, and after.
+    finish = [done(loop, "Stopped."), done(loop, "Stopped.", size=OVER)] if loop == "written" else [done(loop, "Stopped.", size=OVER)]
+    c = Case("goal-kept-" + loop, loop, work + finish + [note("THE NOTE")] + ends(loop, text="Which one?"))
+    c.run("--yes", lines=["/goal ship it"], env=ROOMY)
+    after = c.others()[len(work + finish)]
+    ok(f"asked about the goal just before the note, the model still has the question ({loop})", "THE NOTE" in after[1]["content"] and QUESTION in after[-1]["content"], after)
+    ok(f"and is not asked again ({loop})", c.screen.count(ASKS) == 1 and len(c.sent) == len(work + finish) + 1 + len(ends(loop)) and "one call too many" not in c.screen, c.screen)
+
+@case
+def goal_gone(ok):
+    long = lambda x, **how: done("written", x * 9000, **how)
+    c = Case("goal-gone", "written", [runs("written", fills(x)) for x in "abc"] + [long("d"), long("e"), long("f", size=40000), note("THE NOTE")] + [done("written", "Which one?")] * 3)
+    c.run("--yes", lines=["/goal ship it"], env={"COMIDE_COMPACT_TOKENS": "30000"})
+    after = c.others()[6]
+    ok("where the question about the goal went, and only what followed it stays", len(after) == 4 and "f" * 9000 in after[2]["content"] and "is anything left undone" in after[3]["content"] and QUESTION not in json.dumps(after), after)
+    ok("it is asked again", c.screen.count(ASKS) == 2 and QUESTION in c.others()[7][-1]["content"], c.screen)
+
+# ---- going back after a note
+
+REPLACED = "has been replaced since"
+
 @case
 def rewound(ok):
     def after(name, *notes):
-        c = Case(name, "written", [runs("written", "echo one")] + ends("written") + list(notes))
-        return c.run("--yes", lines=["first", "/compact", "/rewind 1 conversation"]).screen
+        c = Case(name, "written", [runs("written", "echo one")] + ends("written") + [done("written")] + list(notes))
+        return c.run("--yes", lines=["first", "second", "/compact", "/rewind 1 conversation"]).screen
     seen = after("rewound-failed", cut("A"), cut("B"))
-    ok("after a /compact that failed the conversation can still be gone back over", "back to before: first" in seen and "has been replaced" not in seen, seen)
+    ok("after a /compact that failed the conversation can still be gone back over", "back to before: second" in seen and REPLACED not in seen, seen)
     seen = after("rewound-replaced", note("N"))
-    ok("and after one that replaced it, it cannot", "has been replaced since" in seen, seen)
+    ok("and after one that replaced it, it cannot", REPLACED in seen, seen)
+    c = Case("rewound-cleared", "written", [done("written")] * 2)
+    seen = c.run("--yes", lines=["one", "two", "/clear", "/rewind 1 conversation", "/rewind 2 conversation"]).screen
+    ok("after /clear it cannot go back to before any request, the first included", seen.count(REPLACED) == 2 and "back to before" not in seen, seen)
+
+def back_after(kind, loop, later):
+    """Requests one and two, and a note: in the middle of a third, or by /compact. Then /rewind, in the same run or a later one."""
+    def f(ok):
+        what = f"({kind}, {loop}{', in a later run' if later else ''})"
+        c = Case(f"back-{kind}-{loop}-{later}", loop, [])
+        begin = [runs(loop, "echo x > made.txt")] + ends(loop) + [done(loop)]
+        begin += [note("THE NOTE")] if kind == "compact" else [runs(loop, "echo one"), runs(loop, "echo two", size=LONG), note("THE NOTE"), runs(loop, "echo after")] + ends(loop)
+        asks = ["one", "two", "/compact" if kind == "compact" else "three"]
+        n = 2 if kind == "compact" else 3
+        goes = [f"/rewind {n - 1} conversation", f"/rewind {n} files", "four", "/rewind 1 conversation", "five", "/rewind 1 conversation", f"/rewind {n} conversation", "six"]
+        rest = [done(loop)] * 3
+        env = {"COMIDE_COMPACT_TOKENS": LIMIT}
+        if later:
+            c.replies(begin); c.run("--yes", lines=asks, env=env)
+            made = os.path.exists(f"{c.project}/made.txt")
+            c.replies(rest); c.run("--yes", "--continue", lines=goes, env=env)
+        else: made = True; c.replies(begin + rest); c.run("--yes", lines=asks + goes, env=env)
+        four, five, six = c.sent[-3:]
+        said = [l.strip(" ·") for l in c.screen.split("\n") if REPLACED in l or "back to before: " in l]
+        ok(f"after a note the conversation cannot go back to before a request it replaced, and says why {what}", len(said) == 4 and REPLACED in said[0], said)
+        ok(f"and stays as it was {what}", "THE NOTE" in four[1]["content"] and four[-1]["content"] == "four" and (later or kind == "compact" or four[:len(c.sent[-4])] == c.sent[-4]), four)
+        ok(f"it goes back to before a request made after the note {what}", "back to before: four" in said[1] and five[:-1] == four[:-1] and five[-1]["content"] == "five", five)
+        ok(f"and to before the first of all, with nothing asked {what}", "back to before: one" in said[3] and len(six) == 2 and six[1]["content"].endswith("six"), six)
+        ok(f"the files go back all the same {what}", made and "A made.txt" in c.screen and not os.path.exists(f"{c.project}/made.txt"), c.screen)
+    cases.append(f)
+for kind in ("note", "compact"):
+    for loop in LOOPS:
+        for later in (False, True): back_after(kind, loop, later)
+
+@case
+def back_after_p(ok):
+    c = Case("back-after-p", "written", [done("written")] * 2)
+    c.run("--yes", lines=["one", "two"])
+    c.replies([runs("written", "echo one"), runs("written", "echo two", size=LONG), note("THE NOTE"), runs("written", "echo after")] + ends("written"))
+    c.run("-p", "three", "--yes", "--continue", env={"COMIDE_COMPACT_TOKENS": LIMIT})
+    c.replies([]); c.run("--yes", "--continue", lines=["/rewind 1 conversation"])
+    ok("a note that came in a run with -p counts as well, when the conversation is taken up again", REPLACED in c.screen and "back to before" not in c.screen, c.screen)
 
 # claude -p keeps a session of its own between calls, and is sent only what is new in it.
 # This one writes down which session it was told to go on with, and what it was sent.
@@ -235,9 +367,9 @@ mine = "Write the note now." in body
 json.dump({"resumed": args[args.index("--resume") + 1] if "--resume" in args else "", "body": body, "note": mine}, open(f"{log}/{n:02}", "w"))
 talk = sum(not json.load(open(f))["note"] for f in glob.glob(log + "/*"))
 steps = int(os.environ.get("CLAUDE_STEPS", "2"))
-reply = "THE NOTE" if mine else json.dumps({"analysis": "a", "plan": "p", "commands": [] if talk > steps else [{"command": "echo one"}], "task_complete": talk > steps})
+reply = "THE NOTE" if mine else json.dumps({"analysis": "a", "plan": "p", "commands": [] if talk > steps else [{"command": os.environ.get("CLAUDE_COMMAND", "echo one").replace("LETTER", chr(96 + talk))}], "task_complete": talk > steps})
 print(json.dumps({"is_error": False, "result": reply, "session_id": ("note-" if mine else "talk-") + str(n), "stop_reason": "max_tokens" if mine and "CLAUDE_CUT" in os.environ else "end_turn",
-    "total_cost_usd": 0.01, "usage": {"input_tokens": 1000, "output_tokens": 10}}))
+    "total_cost_usd": 0.01, "usage": dict({"input_tokens": 1000, "output_tokens": 10}, **json.loads(os.environ.get("CLAUDE_USAGE", "{}")))}))
 '''
 
 @case
@@ -253,8 +385,14 @@ def claude_session(ok):
         after = seen[[x["note"] for x in seen].index(True) + 1]
         ok(f"with claude -p, what follows a note is a session of its own, sent the note and the request ({name})",
             after["resumed"] == "" and all(p in after["body"] for p in ("THE NOTE", "USER: " + first, "then b.py")), seen)
+    seen = calls("claude-latest", lines=["fix a.py", "/compact", "then b.py"], CLAUDE_STEPS="3", CLAUDE_COMMAND=fills("LETTER"))
+    after = seen[[x["note"] for x in seen].index(True) + 1]
+    ok("and the latest steps, reply and result", after["resumed"] == "" and all(p in after["body"] for p in ("THE NOTE", "The latest steps follow.", "tr '\\\\0' c; echo", "c" * 7000, "then b.py")) and "a" * 7000 not in after["body"], after)
     seen = calls("claude-cut", "-p", "fix a.py", COMIDE_COMPACT_TOKENS=LIMIT, CLAUDE_CUT="1")
     talk = [x["resumed"] for x in seen if not x["note"]]
+    for kind in ("read", "creation"):
+        got = calls("claude-cache-" + kind, "-p", "fix a.py", COMIDE_COMPACT_TOKENS=LIMIT, CLAUDE_USAGE=json.dumps({"input_tokens": 5, f"cache_{kind}_input_tokens": LONG}))
+        ok(f"with claude -p what the cache held or was given counts as well (cache_{kind})", any(x["note"] for x in got), got)
     ok("and where no note could be used, the conversation goes on in the session it had", len(talk) < len(seen) and talk[0] == "" and all(r.startswith("talk-") for r in talk[1:]), seen)
 
 @case

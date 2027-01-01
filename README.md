@@ -261,7 +261,7 @@ They are looked for in `.claude/skills` and `.agents/skills` in the project, the
 
 Old tool output is cut to its opening lines as a conversation grows. When that is not
 enough, and a call's input passes `$COMIDE_COMPACT_TOKENS` (default 120,000, or 75% of
-the model's `contextWindow` when that is smaller), the conversation is replaced by a note
+the model's `contextWindow` when that is smaller), counting what the provider's cache held, the conversation is replaced by a note
 about it: what was asked, what you said to do and not to do, what was found, what was
 changed, what comes next. `/compact` does it on demand, and `/context` shows the threshold
 now in use.
@@ -277,7 +277,16 @@ cut off at the output limit is not used: a shorter one is asked for, once, and i
 fails too the conversation stays as it was and you are told why. Every call that was
 answered counts in the session's cost.
 
-Exact tool output from before the note is gone, and the model is told to look again.
+The latest steps stay after the note as they were: whole replies of the model's with what
+they ran and got back, the newest first to be kept. They take up to 20,000 tokens, or less:
+a sixth of the threshold, half of the conversation, and what keeps the conversation, tool
+definitions included, under half of the threshold. When the very last step alone is longer
+than that, its long output is cut to the two ends, and marked. Nothing but the note stays
+when under 1,000 tokens would be left for them (a short conversation, a small model with
+many tools), or when a reply, or words of yours, would have to be cut. You are told how many
+messages stayed.
+
+Exact tool output from before those steps is gone, and the model is told to look again.
 What the note replaced is written to two files in the run's temporary directory: the
 messages as JSON, and you are told where, and a text (`.txt`, the same name) that can be
 searched. The model is told where the text is, in plan mode for once the plan is approved.
@@ -319,6 +328,10 @@ prompt left out. It goes to `~/.comide/exports/`, or to the file you name.
 `/rewind` goes back to before a request of the conversation: pick the request, and then
 the conversation, the files, or both. When the conversation goes back, the request is
 put in the input box again, to send as it was or to write anew.
+
+Once a note has taken the conversation's place ([Long conversations](#long-conversations)),
+the conversation cannot go back to before the requests made until then, except the first of
+all, before which nothing had been asked. Their files still can.
 
 The files are copies. The moment before comide first changes a file in a request, it
 copies the file as it is: before `edit` and `write`, the file they name; before a

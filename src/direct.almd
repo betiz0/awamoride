@@ -486,7 +486,7 @@ type Call = { handle: http.HttpCall, stream: String, t0: Int, api: String, secre
 
 // The answer in model.almd's shape, with tool calls and usage from wire.Folded.
 type Reply = { content: String, reasoning: String, calls: List[wire.ToolCall], finish: String,
-  usd: Float, input_tokens: Int, cached_tokens: Int, output_tokens: Int, ms: Int }
+  usd: Float, input_tokens: Int, cached_tokens: Int, output_tokens: Int, ms: Int, cache_written: Int = 0 }
 
 effect fn start_request(d: registry.Definition, messages: List[Value], tools: List[Value], max_tokens: Int,
     level: String, limits: live.Limits, step: Int, oversize: Bool) -> Result[Call, String] =
@@ -562,7 +562,7 @@ fn reply_of(c: Call, f: wire.Folded, ms: Int, written: Bool) -> Reply = {
     finish: core.finish_name(core.settled_finish(f.finish, not list.is_empty(calls))),
     usd: if f.meter >= 0.0 then f.meter else 0.0,
     input_tokens: core.count(f.usage.input), cached_tokens: core.count(f.usage.cache_read),
-    output_tokens: core.count(f.usage.output), ms: ms }
+    output_tokens: core.count(f.usage.output), ms: ms, cache_written: core.count(f.usage.cache_write) }
 }
 
 // The finished answer, with every resolved value taken out of a failure or a reply
