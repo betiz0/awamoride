@@ -1270,6 +1270,10 @@ say "== the tools a conversation has: the few, the ones enabled, and the ones re
 ci/tools-check.sh > "$tmp/tools.out" 2>&1 || fails=$((fails + 1))
 cat "$tmp/tools.out"
 
+say "== the hand-over note: whose words are whose, a note cut off, and what goes back under it"
+ci/handover-check.sh > "$tmp/handover.out" 2>&1 || fails=$((fails + 1))
+cat "$tmp/handover.out"
+
 say "== without a task, nothing is started"
 ./comide errand > /dev/null 2>&1
 same "exit 2" "2" "$?"
@@ -2184,6 +2188,9 @@ EOF
   has "a confined command is watched: what is typed while it runs is told with its result" "^told True$" "$tmp/ptc.out"
   has "and Esc with something typed stops the job behind the door and sends it" "^stopped True$" "$tmp/ptc.out"
   pgrep -f 'sleep 40' > /dev/null && bad "the stopped confined job is still running" || good "the job that was stopped is not left running"
+
+  ci/handover-check.sh confined > "$tmp/hconf.out" 2>&1 || fails=$((fails + 1))
+  cat "$tmp/hconf.out"
 
   LOCAL_BASE_URL=http://127.0.0.1:9/v1 LOCAL_API_KEY=none COMIDE_SEARXNG_URL=http://127.0.0.1:9 COMIDE_SHELL="$here/build/comide-shell" COMIDE_FAKE="$tmp/fake" ./comide -p "try the walls" --yes --confined --model local:stand-in --root "$probe/cw/proj" > "$tmp/cw.out" 2> "$tmp/cw.err"
   same "exit 0" "0" "$?"

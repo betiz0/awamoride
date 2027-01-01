@@ -96,16 +96,17 @@ effect fn settled(opts: options.Options) -> Unit =
 // What the waiting line says beside `stop`, its own hint, in parts (ui.almd).
 effect fn hint(opts: options.Options, stop: String) -> ui.Beside = aside.hint(opts.aside, stop)!
 
-// What was handed over, taken: said to the model as this, and not again.
-effect fn told(opts: options.Options) -> String =
-  if opts.aside == "" then ""
+// What was handed over, taken, a line each: said to the model (exchange.told_text), and
+// not again.
+effect fn told(opts: options.Options) -> List[String] =
+  if opts.aside == "" then []
   else {
     let lines = aside.told(opts.aside)!
-    if list.is_empty(lines) then ""
+    if list.is_empty(lines) then []
     else {
       aside.lines_out(aside.told_file(opts.aside), [])!
       options.show(opts, "\n" + ui.note_line(opts.ui, "told comide: " + list.join(lines, " / ")))!
-      "[While you were working, the user said this. It comes from the user, like the task: take it into account from here on.]\n" + list.join(lines, "\n")
+      lines
     }
   }
 
@@ -158,7 +159,7 @@ effect fn progress(opts: options.Options, c: model.Call, shown: Shown, frame: In
 }
 
 effect fn ask_once(opts: options.Options, scratch: String, read: registry.Read, messages: List[Value], tool_defs: List[Value], step: Int) -> Result[Heard, String] = {
-  let c = model.start_from(read, model.limits()!, opts.model, messages, tool_defs, opts.max_tokens, model.effort_from(read, opts.model, opts.effort)!, scratch, step)!
+  let c = model.start_from(read, model.limits()!, opts.model, messages, tool_defs, opts.max_tokens, model.effort_from(read, opts.model, opts.effort)!, model.talk_session(scratch), step)!
   await_reply(opts, c)
 }
 

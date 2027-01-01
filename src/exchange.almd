@@ -19,6 +19,89 @@ fn message(role: String, content: String) -> Value = value.object([("role", valu
 fn tool_message(id: String, content: String) -> Value =
   value.object([("role", value.string("tool")), ("tool_call_id", value.string(id)), ("content", value.string(content))])
 
+// ---- whose words a message holds ---------------------------------------------------------
+//
+// A "user" message is the person's request, or what comide shows the model (a command's
+// output, a question of its own), or both at once. Which it is cannot be told from the
+// text, so it is written down where the message is made, as `origin`:
+//
+//   by       "person" a request, "comide" what comide wrote, "note" a hand-over note
+//   said     the person's own words in it: the line as typed, and what they said while
+//            comide worked or when they declined a command
+//   at       in a note, which of `said` is the request being worked on, if one is
+//   dropped  in a note, how many of the person's words were left out up to now
+//
+// It is for handover.almd. It is kept with the conversation and never sent (unmarked).
+type Origin = { by: String, said: List[String], at: Int?, dropped: Int }
+
+let BY_PERSON = "person"
+let BY_COMIDE = "comide"
+let BY_NOTE = "note"
+
+fn unmarked_one(m: Value) -> Value = match value.get(m, "origin") {
+  none => m,
+  some(_) => value.object(list.filter(value.as_object(m) ?? [], (p) => p.0 != "origin")),
+}
+
+// The messages as they are sent: without `origin`, which a provider may refuse.
+fn unmarked(messages: List[Value]) -> List[Value] = list.map(messages, unmarked_one)
+
+fn with_origin(m: Value, o: Origin) -> Value = {
+  var fields = [("by", value.string(o.by)), ("said", value.array(list.map(o.said, value.string)))]
+  match o.at { some(i) => list.push(fields, ("at", value.int(i))), none => () }
+  if o.by == BY_NOTE then list.push(fields, ("dropped", value.int(o.dropped)))
+  value.object((value.as_object(unmarked_one(m)) ?? []) + [("origin", value.object(fields))])
+}
+
+fn origin_of(m: Value) -> Origin? = match value.get(m, "origin") {
+  none => none,
+  some(o) => some(Origin { by: value.get_string(o, "by") ?? "", said: list.filter_map(value.get_array(o, "said") ?? [], (v) => result.to_option(value.as_string(v))),
+    at: value.get_int(o, "at"), dropped: value.get_int(o, "dropped") ?? 0 }),
+}
+
+// A request: `content` as the model is given it, `typed` as the person typed it.
+fn asked(content: String, typed: String) -> Value =
+  with_origin(message("user", content), Origin { by: BY_PERSON, said: [typed], at: none, dropped: 0 })
+
+// What comide shows the model, with the person's words that are in it, if any.
+fn shown(content: String, said: List[String]) -> Value =
+  with_origin(message("user", content), Origin { by: BY_COMIDE, said: said, at: none, dropped: 0 })
+
+// A hand-over note, with the person's words that were put back under it.
+fn noted(content: String, said: List[String], at: Int?, dropped: Int) -> Value =
+  with_origin(message("user", content), Origin { by: BY_NOTE, said: said, at: at, dropped: dropped })
+
+// A tool's result; marked only when the person's words are in it, as its role says the rest.
+fn tool_result(id: String, content: String, said: List[String]) -> Value =
+  if list.is_empty(said) then tool_message(id, content)
+  else with_origin(tool_message(id, content), Origin { by: BY_COMIDE, said: said, at: none, dropped: 0 })
+
+// Message `to` with the origin of `from`, for a message that is written again.
+fn same_origin(to: Value, from: Value) -> Value = match origin_of(from) {
+  some(o) => with_origin(to, o),
+  none => to,
+}
+
+// What the person said while comide worked, as the model is told it.
+fn told_text(said: List[String]) -> String =
+  "[While you were working, the user said this. It comes from the user, like the task: take it into account from here on.]\n" + list.join(said, "\n")
+
+// What was declined after the model's last answer, with what the person said. No reply reads
+// it before the request ends; the next request goes out with it above.
+let AFTER_ANSWER = "[After your last answer:]\n"
+
+fn after_answer(what: String, said: List[String]) -> Value = shown(AFTER_ANSWER + what, said)
+
+// The same as told_text, put at the end of a message that is there already.
+fn with_told(m: Value, said: List[String]) -> Value = {
+  let more = message("user", (value.get_string(m, "content") ?? "") + "\n\n" + told_text(said))
+  match origin_of(m) {
+    some(o) => with_origin(more, { ...o, said: o.said + said }),
+    // Whose the message was is not known (a conversation kept before `origin`): it stays so.
+    none => more,
+  }
+}
+
 // The ids already in the conversation's calls and results, to avoid when making new ones
 // (C-1, C-20). Shared with convo and errand so every route sees the same history.
 fn used_ids(messages: List[Value]) -> List[String] =
@@ -90,6 +173,33 @@ test "what the model reasoned goes back with the reply it led to" {
   assert(string.contains(m, "\"reasoning_content\":\"the test wants exit 0\""))
   assert(string.contains(m, "\"content\":\"done\""))
   assert(not string.contains(json.stringify(assistant_message({ ...r, reasoning: "  " }, [])), "reasoning_content"))
+}
+
+test "the origin of a message is kept with it, and is not sent" {
+  assert_eq(unmarked([asked("Task Description:\nfix it", "fix it")]), [message("user", "Task Description:\nfix it")])
+  assert_eq(unmarked([shown("$ ls\na.py", ["not b.py"])]), [message("user", "$ ls\na.py")])
+  assert_eq(unmarked([noted("a note", ["fix it"], some(0), 2)]), [message("user", "a note")])
+  assert_eq(unmarked([tool_result("c1", "Not run.", ["use make"])]), [tool_message("c1", "Not run.")])
+  // Everything else a message carries is still there, and one with no origin is as it was.
+  let reply = value.object([("role", value.string("assistant")), ("content", value.string("x")), ("reasoning_content", value.string("why")), ("tool_calls", value.array([]))])
+  assert_eq(unmarked([with_origin(reply, Origin { by: BY_COMIDE, said: [], at: none, dropped: 0 })]), [reply])
+  assert_eq(unmarked([reply, message("system", "S")]), [reply, message("system", "S")])
+  assert_eq(tool_result("c1", "out", []), tool_message("c1", "out"))
+}
+
+test "the origin is read back as it was written, through JSON too" {
+  let back = (m: Value) => origin_of(json.parse(json.stringify(m)) ?? value.null())
+  assert_eq(back(asked("Task Description:\nfix it", "fix it")), some(Origin { by: BY_PERSON, said: ["fix it"], at: none, dropped: 0 }))
+  assert_eq(back(noted("n", ["a", "b"], some(1), 3)), some(Origin { by: BY_NOTE, said: ["a", "b"], at: some(1), dropped: 3 }))
+  assert_eq(back(noted("n", ["a"], none, 0)), some(Origin { by: BY_NOTE, said: ["a"], at: none, dropped: 0 }))
+  assert_eq(back(message("user", "old")), none)
+}
+
+test "words said while comide worked join the message, and the message stays comide's" {
+  let m = with_told(shown("$ make\nok", []), ["leave the tests alone", "and the docs"])
+  assert_eq(value.get_string(m, "content"), some("$ make\nok\n\n" + told_text(["leave the tests alone", "and the docs"])))
+  assert_eq(origin_of(m), some(Origin { by: BY_COMIDE, said: ["leave the tests alone", "and the docs"], at: none, dropped: 0 }))
+  assert_eq(origin_of(with_told(message("user", "old"), ["x"])), none)
 }
 
 test "a call with no id gets one, so its result has something to answer to" {

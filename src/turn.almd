@@ -26,7 +26,7 @@ import self.hooks
 
 // A turn in progress. `tin`, `tcached` and `tout` are the tokens spent; `sigs` are the
 // calls made since the model was last told it was looping. `request` is what the person
-// asked, word for word, and `last_in` the input tokens the provider counted on the last
+// asked as the loop was given it (without what a hook added), and `last_in` the input tokens the provider counted on the last
 // call: the size of the conversation, which decides when a hand-over note takes its place.
 // `aim` is the session's goal (goal.almd), "" for none: how many times the model has been
 // asked whether it is met, whether the last thing said to it was that question, and
@@ -54,15 +54,16 @@ effect fn hooked(opts: options.Options, setup: toolkit.Setup, event: String, too
 let STOP_ROUNDS = 5
 
 // A request, unless a UserPromptSubmit hook stops it; what such a hook prints goes to the
-// model under the request.
-effect fn turn(opts: options.Options, setup0: toolkit.Setup, s: options.Session, user: String) -> options.Session = {
+// model under the request. `typed` is what the person typed for it, `user` the request
+// made of that (agent.almd): a /command's own text, a file named with @.
+effect fn turn(opts: options.Options, setup0: toolkit.Setup, s: options.Session, user: String, typed: String) -> options.Session = {
   // Plan mode is the session's, and can be switched while it runs; --read-only is the run's.
   let setup = if s.plan then { ...setup0, frozen: "plan" } else if opts.read_only then { ...setup0, frozen: "look" } else setup0
   let before = hooked(opts, setup, "UserPromptSubmit", "", value.null(), "", user)!
   if before.stopped then {
     options.show(opts, "\n" + ui.result_line(opts.ui, "not sent: a hook stopped this request: " + before.reason, true))!
     s
-  } else worked(opts, setup, s, user, user
+  } else worked(opts, setup, s, user, typed, user
     + (if before.printed == "" then "" else "\n\n[Added by a hook]\n" + before.printed)
     + (if s.plan then "\n\n" + PLAN_NOTE else ""))!
 }
@@ -77,13 +78,16 @@ let PLAN_NOTE = "[Plan mode: look at the project and answer with a plan, not wit
 fn needs_note(messages: List[Value], tool_defs: List[Value], too_long: Int, last_in: Int,
     defined: registry.Definition?, windowed: Bool, has_history: Bool) -> Bool =
   if windowed then if has_history then last_in > too_long or match defined {
-    some(d) => direct.estimate_messages(messages, tool_defs) > too_long or direct.too_big(d, messages, tool_defs),
+    some(d) => {
+      let sent = exchange.unmarked(messages)
+      direct.estimate_messages(sent, tool_defs) > too_long or direct.too_big(d, sent, tool_defs)
+    },
     none => false,
   } else false
   else last_in > too_long and list.len(messages) > 4
 
-effect fn worked(opts: options.Options, setup: toolkit.Setup, s: options.Session, user: String, sent: String) -> options.Session = {
-  var t = Turn { messages: s.messages + [convo.message("user", sent)], cost: 0.0, allow: s.allow_shell, steps: 0, done: false, interrupted: false,
+effect fn worked(opts: options.Options, setup: toolkit.Setup, s: options.Session, user: String, typed: String, sent: String) -> options.Session = {
+  var t = Turn { messages: s.messages + [exchange.asked(sent, typed)], cost: 0.0, allow: s.allow_shell, steps: 0, done: false, interrupted: false,
     tin: 0, tcached: 0, tout: 0, work: watch.fresh(s.check), check_rounds: 0, sigs: [], loop_warned: false,
     // A goal is not pressed in a session that cannot act on it.
     request: user, last_in: s.last_in, effort: s.effort, effort_model: s.effort_model,
@@ -94,12 +98,12 @@ effect fn worked(opts: options.Options, setup: toolkit.Setup, s: options.Session
     t = step(opts, setup, s, { ...t, messages: convo.compacted(t.messages) })!
     // The turn ended on an answer: a Stop hook may say the work is not finished, and its
     // reason goes to the model as the next thing said.
-    if t.done and not t.interrupted and stop_rounds < STOP_ROUNDS and ended_on_answer(t.messages) then {
+    if t.done and not t.interrupted and stop_rounds < STOP_ROUNDS and t.why == options.ENDED_ANSWER then {
       let at_stop = hooked(opts, setup, "Stop", "", value.null(), "", "")!
       if at_stop.stopped then {
         stop_rounds = stop_rounds + 1
         options.show(opts, "\n" + ui.note_line(opts.ui, "a hook says the work is not finished; comide passes that on"))!
-        t = { ...said(t, convo.message("user", "A check the user set up says the work is not finished:\n" + at_stop.reason)), done: false }
+        t = { ...said(t, exchange.shown("A check the user set up says the work is not finished:\n" + at_stop.reason, [])), done: false }
       }
     }
   }
@@ -112,21 +116,15 @@ effect fn worked(opts: options.Options, setup: toolkit.Setup, s: options.Session
     goal: if t.aim_met then "" else s.goal, last_in: t.last_in, ended: t.why, effort: t.effort, effort_model: t.effort_model }
 }
 
-// Whether the last thing in the conversation is the model answering in words, not a turn
-// cut short by a step limit or an unreachable model.
-fn ended_on_answer(messages: List[Value]) -> Bool = match list.last(messages) {
-  none => false,
-  some(m) => (value.get_string(m, "role") ?? "") == "assistant" and list.is_empty(value.get_array(m, "tool_calls") ?? []),
-}
-
 // The conversation has outgrown the model: a note takes its place (handover.almd). If the
 // note cannot be written the turn goes on as it was, and is not asked again until the
 // conversation has grown by another call.
-effect fn handed_over(opts: options.Options, setup: toolkit.Setup, read: registry.Read, t: Turn) -> Turn =
-  match handover.written(read, opts.model, opts.effort, setup.scratch, t.messages, t.request, t.aim) {
+effect fn handed_over(opts: options.Options, setup: toolkit.Setup, s: options.Session, read: registry.Read, t: Turn) -> Turn =
+  match handover.written(read, opts.model, opts.effort, setup.scratch, t.messages, t.request, t.aim,
+    handover.reach_of(setup.door_url, setup.runner, opts.read_only, s.plan)) {
     err(e) => {
-      options.show(opts, "\n" + ui.note_line(opts.ui, "the conversation is long, and a note could not be written in its place: " + string.take(e, 200)))!
-      { ...t, last_in: 0 }
+      options.show(opts, "\n" + ui.note_line(opts.ui, "the conversation is long, and a note could not be written in its place: " + string.take(e.why, 200)))!
+      { ...t, last_in: 0, cost: t.cost + e.cost_usd }
     },
     ok(n) => {
       options.show(opts, "\n" + ui.note_line(opts.ui, "the conversation was long; a note now stands in its place (" + int.to_string(n.before / 1000) + "k → "
@@ -143,7 +141,7 @@ effect fn step(opts: options.Options, setup: toolkit.Setup, s: options.Session, 
   // What the person said while the last step was worked (waiting.almd) is said to the
   // model before its next reply.
   let said_meanwhile = waiting.told(opts)!
-  let t = if said_meanwhile == "" then t0 else { ...t0, messages: t0.messages + [convo.message("user", said_meanwhile)] }
+  let t = if list.is_empty(said_meanwhile) then t0 else said(t0, exchange.shown(exchange.told_text(said_meanwhile), said_meanwhile))
   // Stopped to say something else at once: the request ends here.
   let stopping = waiting.stopping(opts)!
   if stopping or (opts.max_steps > 0 and t.steps >= opts.max_steps) then {
@@ -163,7 +161,7 @@ effect fn step(opts: options.Options, setup: toolkit.Setup, s: options.Session, 
     }
     let history = handover.has_history(t.messages)
     let t2 = if needs_note(t.messages, tool_defs, too_long, t.last_in, defined, windowed, history) then
-      handed_over(opts, setup, read, t)! else t
+      handed_over(opts, setup, s, read, t)! else t
     let step = s.steps + t2.steps + 1
     match waiting.call_model(opts, setup.scratch, read, t2.messages, tool_defs, step, 0, false) {
       err(e) => {
@@ -203,7 +201,7 @@ effect fn answered(opts: options.Options, setup: toolkit.Setup, t: Turn, h: wait
       Ask => {
         if opts.live then finish_answer(opts, h.reply, h.printed)!
         options.show(opts, "\n" + ui.note_line(opts.ui, "a goal stands; comide asks whether it is met"))!
-        said({ ...t, aim_asked: true, aim_rounds: t.aim_rounds + 1 }, convo.message("user", goal.asked(t.aim)))
+        said({ ...t, aim_asked: true, aim_rounds: t.aim_rounds + 1 }, exchange.shown(goal.asked(t.aim), []))
       },
       Met => {
         finish_answer(opts, h.reply, h.printed)!
@@ -222,18 +220,18 @@ effect fn answered(opts: options.Options, setup: toolkit.Setup, t: Turn, h: wait
     },
     RunCheck(command) => {
       if opts.live then finish_answer(opts, h.reply, h.printed)!
-      let (out, bad, ran, allow_now) = run_check(opts, setup, command, t.allow)!
+      let (out, bad, ran, allow_now, words) = run_check(opts, setup, command, t.allow)!
       let checked = { ...t, allow: allow_now, check_rounds: t.check_rounds + 1, work: if ran then watch.checked(t.work, command, bad) else t.work }
-      if ran and bad then said(checked, convo.message("user", watch.check_failed_note(command, out, setup.solve_reason == "")))
+      if ran and bad then said(checked, exchange.shown(watch.check_failed_note(command, out, setup.solve_reason == ""), []))
       else {
         if not opts.live then finish_answer(opts, h.reply, h.printed)!
-        ended(checked, options.ENDED_ANSWER)
+        ended(if list.is_empty(words) then checked else said(checked, exchange.after_answer(check_declined(command, words), words)), options.ENDED_ANSWER)
       }
     },
     Remind(command) => {
       if opts.live then finish_answer(opts, h.reply, h.printed)!
       options.show(opts, "\n" + ui.note_line(opts.ui, "the last run of " + command + " failed; comide asks the model to go on"))!
-      said({ ...t, check_rounds: t.check_rounds + 1 }, convo.message("user", watch.still_failing_note(command, setup.solve_reason == "")))
+      said({ ...t, check_rounds: t.check_rounds + 1 }, exchange.shown(watch.still_failing_note(command, setup.solve_reason == ""), []))
     },
   }
 
@@ -258,15 +256,16 @@ effect fn looping(opts: options.Options, t: Turn) -> Turn =
     ended(t, options.ENDED_REPEATING)
   } else {
     options.show(opts, "\n" + ui.note_line(opts.ui, "the same calls three times over; comide asks the model to step back"))!
-    said({ ...t, loop_warned: true, sigs: ([]: List[String]) }, convo.message("user", watch.LOOP_NOTE))
+    said({ ...t, loop_warned: true, sigs: ([]: List[String]) }, exchange.shown(watch.LOOP_NOTE, []))
   }
 
 // ---- the tools, shown ------------------------------------------------------------------
 
-type Ran = { results: List[Value], allow: Bool, spent: Float, work: watch.Work }
-
 // The tool messages, whether shell is allowed from now on, what the tools spent on models
-// of their own, and what the calls did to the work (watch.almd).
+// of their own, what the calls did to the work (watch.almd), and what the person said
+// where they declined one.
+type Ran = { results: List[Value], allow: Bool, spent: Float, work: watch.Work, said: List[String] = [] }
+
 effect fn run_calls(opts: options.Options, setup: toolkit.Setup, calls: List[model.ToolCall], allow0: Bool, work0: watch.Work) -> Ran = {
   var ran = Ran { results: [], allow: allow0, spent: 0.0, work: work0 }
   for c in calls { ran = run_call(opts, setup, c, ran)! }
@@ -374,14 +373,15 @@ effect fn run_offered(opts: options.Options, setup: toolkit.Setup, c: model.Tool
   let r = if post.stopped then toolkit.ToolResult { text: r0.text + "\n\n[A check the user set up objects to this:]\n" + post.reason, brief: r0.brief + " · a hook objects", failed: true, cost_usd: r0.cost_usd }
     else r0
   options.show(opts, ui.result_line(u, r.brief, r.failed))!
-  Ran { results: ran.results + [convo.tool_message(c.id, r.text)], allow: p.allow_from_now, spent: ran.spent + r.cost_usd,
+  let words = if p.run or refused != "" or p.said == "" then [] else [p.said]
+  Ran { results: ran.results + [exchange.tool_result(c.id, r.text, words)], said: ran.said + words, allow: p.allow_from_now, spent: ran.spent + r.cost_usd,
     work: if p.run then watch.after(ran.work, c.name, c.arguments, r.failed) else ran.work }
 }
 
 // The model said it was done with files changed since the check last ran: comide runs the
 // check itself, asking first as for any command. (the output, whether it failed, whether
-// it ran, shell allowed from now on)
-effect fn run_check(opts: options.Options, setup: toolkit.Setup, command: String, allow0: Bool) -> (String, Bool, Bool, Bool) = {
+// it ran, shell allowed from now on, what the person said in declining it)
+effect fn run_check(opts: options.Options, setup: toolkit.Setup, command: String, allow0: Bool) -> (String, Bool, Bool, Bool, List[String]) = {
   let u = opts.ui
   options.show(opts, "\n" + ui.call_line(u, "shell", command + "  (comide checks the change)"))!
   // comide's own check is a shell command like any other, and a hook for shell hears of it.
@@ -396,13 +396,17 @@ effect fn run_check(opts: options.Options, setup: toolkit.Setup, command: String
   }
   if not p.run then {
     options.show(opts, ui.result_line(u, "not run", true))!
-    ("", false, false, p.allow_from_now)
+    ("", false, false, p.allow_from_now, if p.said == "" then [] else [p.said])
   } else {
     let r = tools.run(setup, "shell", json.stringify(value.object([("command", value.string(command))])))!
     options.show(opts, ui.result_line(u, r.brief, r.failed))!
-    (r.text, r.failed, true, p.allow_from_now)
+    (r.text, r.failed, true, p.allow_from_now, [])
   }
 }
+
+// The check the person declined, with what they said, as the model is told of it.
+fn check_declined(command: String, said_: List[String]) -> String =
+  "$ " + command + "\n[not run: comide was to check the change with this; the user declined it and said: " + list.join(said_, "\n") + "]"
 
 // What is left of an answer once the streamed lines are on screen.
 effect fn finish_answer(opts: options.Options, r: model.Reply, printed: Int) -> Unit =
@@ -419,4 +423,14 @@ effect fn finish_answer(opts: options.Options, r: model.Reply, printed: Int) -> 
 effect fn record_cost(total: Float) -> Unit = {
   let path = env.get("COMIDE_COST_FILE") ?? ""
   if path != "" then { let _ = fs.write_text(path, convo.usd(total) + "\n") }
+}
+
+test "whose words a message holds does not change when a note is due" {
+  let d = registry.Definition { ...registry.d0(), context_window: some(40000) }
+  let sizes = [1000, 80000, 85000, 88000, 89000, 90000, 91000, 100000]
+  let judged = (messages: List[Value]) => needs_note(messages, [], 30000, 0, some(d), true, true)
+  let plain = list.map(sizes, (n) => judged([exchange.message("user", string.repeat("x", n))]))
+  let marked = list.map(sizes, (n) => judged([exchange.asked(string.repeat("x", n), string.repeat("y", 3000))]))
+  assert_eq(marked, plain)
+  assert(list.contains(plain, true) and list.contains(plain, false))
 }

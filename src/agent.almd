@@ -102,7 +102,8 @@ When you answer:
 
 // ---- slash commands --------------------------------------------------------------------
 
-type Slash = { name: String, arg: String }
+// `typed` is the line as the person typed it, for the commands that start a request.
+type Slash = { name: String, arg: String, typed: String = "" }
 
 fn command_of(line: String) -> Slash? = {
   let t = string.trim(line)
@@ -368,7 +369,7 @@ effect fn chat(opts0: options.Options) -> Result[Int, String] = {
   if not opts0.live then {
     let talk0 = Talk { opts: judged, s: start, open: false }
     let after = one_turn(talk0, setup_now(talk0, place)!,
-      context_for(opts0.root, "", opts0.prompt, list.contains(setup.offered, "look"))!, place)!
+      context_for(opts0.root, "", opts0.prompt, list.contains(setup.offered, "look"))!, opts0.prompt, place)!
     penned.close(setup)!
     // A helper's conversation is not the person's: kept, it would be the one --continue finds.
     // Record the level actually sent to this model, so a later default change does not
@@ -563,9 +564,9 @@ effect fn talk(opts0: options.Options, place: Place) -> Result[Int, String] = {
             // `!command`: the person's own command, run as they typed it and shown to them.
             some(command) => bang(t, place, string.trim(command))!,
             none => match command_of(text) {
-              some(c) => slash(t, place, Slash { name: canonical(c.name), arg: c.arg })!,
+              some(c) => slash(t, place, Slash { name: canonical(c.name), arg: c.arg, typed: text })!,
               none => if string.trim(text) == "" then t
-                else { ...one_turn(t, setup_now(t, place)!, with_context(t, place, text)!, place)!, ran: "" },
+                else { ...one_turn(t, setup_now(t, place)!, with_context(t, place, text)!, text, place)!, ran: "" },
             },
           }
           // What was typed while the request was worked and did not reach the model is
@@ -655,8 +656,9 @@ test "an image named with @ is to be looked at only where there is a tool that l
 
 // One request, worked by the loop the session was started with. Before sending, make the
 // system prompt, tool schema and execution refusal agree on whether solve can be called
-// now; the person is told only when it changes (Decision 10, C-11).
-effect fn one_turn(t: Talk, setup: toolkit.Setup, text: String, place: Place) -> Talk = {
+// now; the person is told only when it changes (Decision 10, C-11). `typed` is the line the
+// person typed, `text` the request comide made of it.
+effect fn one_turn(t: Talk, setup: toolkit.Setup, text: String, typed: String, place: Place) -> Talk = {
   // The name and availability come from the same read in setup_now (C-11).
   let ok_solve = setup.solve_ok
   let reason = setup.solve_reason
@@ -668,7 +670,7 @@ effect fn one_turn(t: Talk, setup: toolkit.Setup, text: String, place: Place) ->
     else "solve is not available with " + opts1.model + ": " + reason + " The model will edit the files directly."))
   let head = if changed then { ...t.s, messages: [convo.message("system", system_for(place, ok_solve))] + list.drop(t.s.messages, 1) } else t.s
   // A level recorded for another model is not this model's effective level (C-13).
-  let worked = if opts1.written then penned.turn(opts1, setup, head, text)! else turn.turn(opts1, setup, head, text)!
+  let worked = if opts1.written then penned.turn(opts1, setup, head, text, typed)! else turn.turn(opts1, setup, head, text, typed)!
   { ...t, opts: opts1, s: worked }
 }
 
@@ -689,11 +691,9 @@ effect fn slash(t: Talk, place: Place, c: Slash) -> Talk = {
     cleared
   }
   else if c.name == "/compact" then {
-    let noted = { ...compact(t, place)!, marks: files_only(t.marks) }
-    marks_saved(place, noted)!
-    noted
+    compact(t, place)!
   }
-  else if c.name == "/goal" then aim(t, place, c.arg)!
+  else if c.name == "/goal" then aim(t, place, c.arg, c.typed)!
   else if c.name == "/plan" then {
     let on = if c.arg == "off" then false else if c.arg == "on" then true else not s.plan
     println(ui.note_line(u, if on then "plan mode: comide looks and plans, and changes nothing until you say /go" else "plan mode is off"))
@@ -703,7 +703,7 @@ effect fn slash(t: Talk, place: Place, c: Slash) -> Talk = {
     if not s.plan then { println(ui.note_line(u, "there is no plan waiting: /plan starts one")); t }
     else {
       println(ui.note_line(u, "the plan is approved; comide carries it out"))
-      one_turn({ ...t, s: { ...s, plan: false } }, setup_now(t, place)!, "The plan is approved. Carry it out now." + (if c.arg == "" then "" else " " + c.arg), place)!
+      one_turn({ ...t, s: { ...s, plan: false } }, setup_now(t, place)!, "The plan is approved. Carry it out now." + (if c.arg == "" then "" else " " + c.arg), c.typed, place)!
     }
   }
   else if c.name == "/cost" then { println(ui.note_line(u, "this session: " + convo.usd(s.cost) + " over " + int.to_string(s.steps) + " model calls")); t }
@@ -724,11 +724,11 @@ effect fn slash(t: Talk, place: Place, c: Slash) -> Talk = {
   else if c.name == "/resume" then resume(t, place, c.arg)!
   else if c.name == "/export" then { export(t, place, c.arg)!; t }
   else if c.name == "/copy" then { copy(t)!; t }
-  else if c.name == "/init" then one_turn(t, setup_now(t, place)!, INIT_REQUEST + (if c.arg == "" then "" else "\n\n" + c.arg), place)!
-  else if c.name == "/review" then one_turn(t, setup_now(t, place)!, REVIEW_REQUEST + (if c.arg == "" then "" else "\n\nWhat to look at in particular: " + c.arg), place)!
+  else if c.name == "/init" then one_turn(t, setup_now(t, place)!, INIT_REQUEST + (if c.arg == "" then "" else "\n\n" + c.arg), c.typed, place)!
+  else if c.name == "/review" then one_turn(t, setup_now(t, place)!, REVIEW_REQUEST + (if c.arg == "" then "" else "\n\nWhat to look at in particular: " + c.arg), c.typed, place)!
   else if offered_opsx(place, c.name) then match openspec.request(place.setup.skills, c.name, c.arg) {
     err(e) => { println(ui.note_line(u, e)); t },
-    ok(text) => one_turn(t, setup_now(t, place)!, text, place)!,
+    ok(text) => one_turn(t, setup_now(t, place)!, text, c.typed, place)!,
   }
   else { told(t, place, c)!; t }
 }
@@ -990,7 +990,7 @@ effect fn resume(t: Talk, place: Place, arg: String) -> Talk = {
 }
 
 // /goal: show the goal, clear it, or set one and start on it (goal.almd).
-effect fn aim(t: Talk, place: Place, arg: String) -> Talk = {
+effect fn aim(t: Talk, place: Place, arg: String, typed: String) -> Talk = {
   let u = t.opts.ui
   if arg == "" then {
     println(ui.note_line(u, if t.s.goal == "" then "no goal is set; /goal TEXT sets one, and comide works until it is met" else "goal: " + t.s.goal + "   (/goal clear to drop it)"))
@@ -1000,7 +1000,7 @@ effect fn aim(t: Talk, place: Place, arg: String) -> Talk = {
     { ...t, s: { ...t.s, goal: "" } }
   } else {
     println(ui.note_line(u, "goal: " + arg))
-    one_turn({ ...t, s: { ...t.s, goal: arg } }, setup_now(t, place)!, goal.opening(arg), place)!
+    one_turn({ ...t, s: { ...t.s, goal: arg } }, setup_now(t, place)!, goal.opening(arg), typed, place)!
   }
 }
 
@@ -1009,12 +1009,18 @@ effect fn aim(t: Talk, place: Place, arg: String) -> Talk = {
 effect fn compact(t: Talk, place: Place) -> Talk = {
   let u = t.opts.ui
   if list.len(t.s.messages) < 3 then { println(ui.note_line(u, "there is nothing to make shorter yet")); t }
-  else match handover.written(registry.read()!, t.opts.model, t.opts.effort, place.setup.scratch, t.s.messages, "", t.s.goal) {
-    err(e) => { println(ui.note_line(u, "a note could not be written: " + string.take(e, 200))); t }
+  else match handover.written(registry.read()!, t.opts.model, t.opts.effort, place.setup.scratch, t.s.messages, "", t.s.goal,
+    handover.reach_of(place.setup.door_url, place.setup.runner, t.opts.read_only, t.s.plan)) {
+    err(e) => {
+      println(ui.note_line(u, "a note could not be written: " + string.take(e.why, 200)))
+      { ...t, s: { ...t.s, cost: t.s.cost + e.cost_usd } }
+    }
     ok(n) => {
       println(ui.note_line(u, "a note now stands in place of the conversation (" + int.to_string(n.before / 1000) + "k → "
         + int.to_string(n.after / 1000) + "k characters, " + convo.usd(n.cost_usd) + "); what it replaced is in " + n.kept_at))
-      { ...t, s: { ...t.s, messages: n.messages, cost: t.s.cost + n.cost_usd, last_in: 0 } }
+      let noted = { ...t, s: { ...t.s, messages: n.messages, cost: t.s.cost + n.cost_usd, last_in: 0 }, marks: files_only(t.marks) }
+      marks_saved(place, noted)!
+      noted
     }
   }
 }

@@ -15,7 +15,9 @@
 import almai.live as live
 import almai.core as core
 import env
+import fs
 import self.direct as direct
+import self.exchange as exchange
 import self.registry as registry
 
 // `arguments` is the JSON text the model wrote, parsed only when the tool runs, so a
@@ -169,6 +171,18 @@ effect fn effort_or_default(model: String, asked: String) -> String =
 // Failures go back as almai.core's words for them ("status 429: ...", "transport: ..."),
 // which the loop's retry reads.
 // `effort` is sent as it is given, "" sending none on the legacy path.
+// Where claude -p's session of the conversation is kept between its calls. A call that is not
+// the conversation's (ask_from) must not use it: the next call of the conversation would
+// go on in that session, and send only what it takes to be new.
+fn talk_session(scratch: String) -> String = scratch + "/claude-session.json"
+
+// The conversation was replaced: its next call starts a session afresh.
+effect fn forget_session(scratch: String) -> Unit = {
+  if fs.exists(talk_session(scratch)) then { let _ = fs.write_text(talk_session(scratch), "") } else ()
+}
+
+// Every request goes out through start_for or start_from, and neither sends `origin`
+// (exchange.almd).
 // The shared dispatch after the actual legacy/defined choice: `session` and
 // `legacy_effort` let an errand keep the old non-persistent, effort-free legacy request
 // without guessing the route from the model's name (C-16, Decision 1, 5).
@@ -178,12 +192,12 @@ effect fn start_for(lim: live.Limits, model: String, messages: List[Value], tool
     err(e) => err(e),
     ok(some(d)) => {
       let level = registry.level_for(d, effort)
-      match direct.start_request(d, messages, tools, max_tokens, level, lim, step, oversize) {
+      match direct.start_request(d, exchange.unmarked(messages), tools, max_tokens, level, lim, step, oversize) {
         ok(c) => ok(Call { route: Defined(c), effort: level, secrets: c.secrets }),
         err(e) => err(e),
       }
     },
-    ok(none) => match live.start(live.Request { model: model, messages: messages, tools: tools,
+    ok(none) => match live.start(live.Request { model: model, messages: exchange.unmarked(messages), tools: tools,
       max_tokens: max_tokens, effort: legacy_effort, session: session }, lim) {
       ok(p) => ok(Call { route: Legacy(p), effort: legacy_effort, secrets: [] }),
       err(e) => err(core.error_text(e)),
@@ -191,20 +205,21 @@ effect fn start_for(lim: live.Limits, model: String, messages: List[Value], tool
   }
 
 // Start from the definition already read for this step, so the threshold, estimate and
-// send all use one read and one tool list (C-5).
+// send all use one read and one tool list (C-5). `session` is talk_session for a call of the
+// conversation, and "" for one beside it.
 effect fn start_from(read: registry.Read, lim: live.Limits, model: String, messages: List[Value],
-    tools: List[Value], max_tokens: Int, effort: String, scratch: String, step: Int) -> Result[Call, String] =
+    tools: List[Value], max_tokens: Int, effort: String, session: String, step: Int) -> Result[Call, String] =
   match definition_in(read, model) {
     err(e) => err(e),
     ok(some(d)) => {
       let level = registry.level_for(d, effort)
-      match direct.start_request(d, messages, tools, max_tokens, level, lim, step, false) {
+      match direct.start_request(d, exchange.unmarked(messages), tools, max_tokens, level, lim, step, false) {
         ok(c) => ok(Call { route: Defined(c), effort: level, secrets: c.secrets }),
         err(e) => err(e),
       }
     },
-    ok(none) => match live.start(live.Request { model: model, messages: messages, tools: tools,
-      max_tokens: max_tokens, effort: effort, session: scratch + "/claude-session.json" }, lim) {
+    ok(none) => match live.start(live.Request { model: model, messages: exchange.unmarked(messages), tools: tools,
+      max_tokens: max_tokens, effort: effort, session: session }, lim) {
       ok(p) => ok(Call { route: Legacy(p), effort: effort, secrets: [] }),
       err(e) => err(core.error_text(e)),
     },
@@ -212,7 +227,7 @@ effect fn start_from(read: registry.Read, lim: live.Limits, model: String, messa
 
 effect fn start_with(lim: live.Limits, model: String, messages: List[Value], tools: List[Value],
     max_tokens: Int, effort: String, scratch: String, step: Int, oversize: Bool) -> Result[Call, String] =
-  start_for(lim, model, messages, tools, max_tokens, effort, scratch + "/claude-session.json", effort, step, oversize)
+  start_for(lim, model, messages, tools, max_tokens, effort, talk_session(scratch), effort, step, oversize)
 
 effect fn start_errand(lim: live.Limits, model: String, messages: List[Value], tools: List[Value],
     max_tokens: Int, effort: String, step: Int) -> Result[Call, String] =
@@ -250,17 +265,14 @@ effect fn abandon(c: Call) -> Unit = match c.route {
 // itself (a hand-over note), where there is nothing to stream to the person.
 let ASK_MAX_S = 600
 
-effect fn ask_from(read: registry.Read, model: String, messages: List[Value], max_tokens: Int, effort: String, scratch: String, step: Int) -> Result[Reply, String] = {
-  let c = start_from(read, limits()!, model, messages, [], max_tokens, effort, scratch, step)!
+effect fn ask_from(read: registry.Read, model: String, messages: List[Value], max_tokens: Int, effort: String, step: Int) -> Result[Reply, String] = {
+  let c = start_from(read, limits()!, model, messages, [], max_tokens, effort, "", step)!
   let t0 = datetime.now_ms()
   let most = int.max(ASK_MAX_S, if string.trim(env.get("COMIDE_CALL_TIMEOUT_S") ?? "") == "" then 0 else wait_max_s()!)
   while not is_done(c)! and datetime.now_ms() - t0 <= most * 1000 { env.sleep_ms(100) }
   if not is_done(c)! then { abandon(c)!; err("request timeout: no complete answer within " + int.to_string(most) + "s") }
   else settle(c, [])
 }
-
-effect fn ask(model: String, messages: List[Value], max_tokens: Int, effort: String, scratch: String, step: Int) -> Result[Reply, String] =
-  ask_from(registry.read()!, model, messages, max_tokens, effort, scratch, step)
 
 effect fn settle_with(c: Call, used: List[String], written: Bool) -> Result[Reply, String] = match c.route {
   Legacy(p) => match live.finish(p) {
